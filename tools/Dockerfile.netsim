@@ -1,0 +1,8 @@
+FROM debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ make iproute2 && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY . .
+RUN make -j2 game_server bot_client

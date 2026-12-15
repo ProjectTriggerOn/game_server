@@ -17,7 +17,7 @@ TEST_BIN = build/tests
 SHARED_TEST_FLAGS = $(SIM_FLAGS) -IShared $(DEPFLAGS)
 SERVER_TEST_FLAGS = $(SHARED_TEST_FLAGS) -INetwork
 
-TOOLS = session_test floodtest
+TOOLS = session_test floodtest bot_client
 
 DIGEST_SRC = Shared/tools/sim_digest.cpp
 DIGEST_BIN = build/sim_digest
@@ -64,6 +64,9 @@ session_test: tools/session_test.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
 floodtest: tools/flood_client.cpp
+	$(CXX) $(CXXFLAGS) $< -o $@ -LThirdParty/enet/lib -lenet -lpthread
+
+bot_client: tools/bot_client.cpp tools/lab_port.h $(SHARED_HEADERS)
 	$(CXX) $(CXXFLAGS) $< -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
 DEPS = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
