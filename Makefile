@@ -1,6 +1,7 @@
+SIM_FLAGS = -std=c++17 -O2 -Wall -Wextra -ffp-contract=off
 CXX      = g++
-CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -INetwork -IThirdParty/enet/include
-CXXFLAGS += -ffp-contract=off -IShared
+CXXFLAGS = $(SIM_FLAGS) -INetwork -IThirdParty/enet/include
+CXXFLAGS += -IShared
 DEPFLAGS = -MMD -MP
 
 SRCS = main.cpp Network/enet_server_network.cpp Network/game_server.cpp
@@ -12,10 +13,14 @@ TEST_OBJS = $(patsubst %.cpp,build/obj/%.o,$(TEST_SRCS))
 TEST_BIN = build/tests
 
 # Shared tests see only Shared/; server tests may also see Network/.
-SHARED_TEST_FLAGS = -std=c++17 -O2 -Wall -Wextra -ffp-contract=off -IShared $(DEPFLAGS)
+SHARED_TEST_FLAGS = $(SIM_FLAGS) -IShared $(DEPFLAGS)
 SERVER_TEST_FLAGS = $(SHARED_TEST_FLAGS) -INetwork
 
 TOOLS = session_test floodtest
+
+DIGEST_SRC = Shared/tools/sim_digest.cpp
+DIGEST_BIN = build/sim_digest
+SHARED_HEADERS = $(wildcard Shared/*.h)
 
 all: $(TARGET)
 
@@ -46,6 +51,12 @@ $(TEST_BIN): $(TEST_OBJS)
 test: $(TEST_BIN)
 	./$(TEST_BIN)
 
+digest: $(DIGEST_BIN)
+
+$(DIGEST_BIN): $(DIGEST_SRC) $(SHARED_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(SIM_FLAGS) -IShared $< -o $@
+
 tools: $(TOOLS)
 
 session_test: tools/session_test.cpp
@@ -61,4 +72,4 @@ clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET) $(TOOLS)
 	rm -rf build
 
-.PHONY: all clean test tools
+.PHONY: all clean test digest tools

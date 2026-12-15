@@ -4,6 +4,7 @@
 #include <cmath>
 #include <vector>
 
+#include "map_io.h"
 #include "sim_config.h"
 #include "sim_math.h"
 
@@ -24,6 +25,21 @@ struct CapsuleResult {
     Vec3 velocity;
     bool grounded;
 };
+
+// The one MapAABB -> Collider conversion. ResolveCapsule's result depends on
+// collider order, so every caller must build its list through this function.
+inline std::vector<Collider> CollidersFromMap(const mapio::MapData& data) {
+    std::vector<Collider> colliders;
+    colliders.reserve(data.colliders.size());
+    for (const mapio::MapAABB& source : data.colliders) {
+        Collider collider;
+        collider.box.min = {source.minX, source.minY, source.minZ};
+        collider.box.max = {source.maxX, source.maxY, source.maxZ};
+        collider.isGround = source.isGround != 0;
+        colliders.push_back(collider);
+    }
+    return colliders;
+}
 
 namespace detail {
 
