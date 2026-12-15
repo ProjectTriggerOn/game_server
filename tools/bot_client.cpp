@@ -215,6 +215,7 @@ struct Session {
     bool joined = false, closing = false;
     double lastReceive = 0, accumulator = 0, view = 0, nextTrace = 0;
     unsigned streak = 0;
+    bool hitchSession = false, recoveredSample = false;
     Snapshot latest{};
     sim::PlayerSimState current{};
     sim::PredictionBuffer history;
@@ -304,23 +305,9 @@ struct Session {
         return events;
     }
 
-    void Renumber(uint32_t p0) {
-        // After a long stall the ring can start past the snapshot. Only the
-        // retained suffix ending at P0-1 is needed to rewind.
-        if (!history.Find(p0 - 1)) throw std::runtime_error("renumber target expired");
-        uint32_t first = p0 - 1;
-        while (TickNewer(first, latest.serverTick) && history.Find(first - 1)) --first;
-        const auto previous = history;
-        history.Clear();
-        for (uint32_t tick = first; tick != p0; ++tick) {
-            const auto* entry = previous.Find(tick);
-            history.Record(entry->cmd, entry->state);
-            current = entry->state;
-            lastReal = entry->cmd;
-        }
-    }
+    uint32_t nextTick = 0;
 
-    bool Resync(uint32_t base, double now) {
+    void Resync(uint32_t base, double now) {
         const uint32_t p0 = input.ResyncTick(base, latest.serverTick, peer->roundTripTime / 1000.0);
         const int32_t d = static_cast<int32_t>(base + 1 - p0);
         uint32_t next = p0;
@@ -345,7 +332,7 @@ struct Session {
         case InputClock::ResyncAction::RENUMBER:
             path = "RENUMBER";
             ++m.renumbers;
-            Renumber(p0);
+            // Keep current state. Record restarts the ring at the discontinuity.
             accumulator = 0;
             break;
         }
@@ -354,13 +341,15 @@ struct Session {
                      "target=%.2f p0=%u next=%u rtt_ms=%u\n", options.label.c_str(), now,
                      latest.serverTick, base, path, d, latest.inputLead, input.TargetLead(),
                      p0, next, peer->roundTripTime);
-        return action != InputClock::ResyncAction::PAUSE;
+        nextTick = next;
     }
 
-    bool Reconcile(double now, unsigned oldUnderruns) {
+    void Reconcile(double now, unsigned oldUnderruns) {
         const auto r = history.Reconcile(latest.serverTick, latest.local, latest.localTeam,
                                          world, current);
         if (!r.ignored && !r.needsResync) {
+            if (hitchSession && now - m.hitchEnd >= 2 && now - m.hitchEnd <= 3)
+                recoveredSample = true;
             ++m.comparable;
             m.maxError = std::max(m.maxError, r.positionError);
             if (r.fireRollback) ++m.rollbacks;
@@ -373,9 +362,9 @@ struct Session {
         streak = r.corrected ? streak + 1 : 0;
         m.longest = std::max(m.longest, streak);
         const uint32_t base = history.NewestTick() ? history.NewestTick() : latest.serverTick;
-        input.OnSnapshot(latest.serverTick, latest.inputLead, latest.underruns, base);
+        input.OnSnapshot(latest.serverTick, latest.inputLead, latest.underruns, history.NewestTick());
         interp.OnSnapshot(latest.serverTick, now);
-        const bool reset = input.NeedsResync() && Resync(base, now);
+        if (r.needsResync || input.NeedsResync()) Resync(base, now);
         if (r.corrected || m.underruns != oldUnderruns || now >= nextTrace) {
             std::fprintf(stderr, "[%s] trace t=%.6f server=%u lead=%.4f target=%.2f "
                          "underruns=+%u corrected=%d pos_m=%.6f delay_ms=%.3f\n",
@@ -384,12 +373,11 @@ struct Session {
                          r.positionError, interp.DelayTicks() * 1000 / sim::TICK_RATE);
             nextTrace = now + 1;
         }
-        return reset;
     }
 
     void Predict() {
         InputCmd cmd = script.Next(options.script, current);
-        cmd.tick = history.NewestTick() + 1;
+        cmd.tick = nextTick++;
         cmd.viewTick = static_cast<uint32_t>(view);
         cmd.viewFrac = static_cast<float>(view - cmd.viewTick);
         if (cmd.viewFrac >= 1) cmd.viewFrac = std::nextafter(1.0f, 0.0f);
@@ -435,9 +423,7 @@ struct Session {
             return false;
         }
         if (!latest.serverTick) return true;
-        // A new prediction origin already accounts for the elapsed stall.
-        if (previous != latest.serverTick && Reconcile(now, oldUnderruns))
-            elapsed = 1.0 / options.hz;
+        if (previous != latest.serverTick) Reconcile(now, oldUnderruns);
         // Wait for authoritative exhaustion so the last shot can be compared.
         if (!latest.local.ammo && !latest.local.ammoReserve) {
             enet_peer_disconnect(peer, 0);
@@ -450,8 +436,8 @@ struct Session {
             for (auto& remote : remotes)
                 if (!remote.history.empty()) remote.Render(view, m);
         }
-        accumulator += elapsed * sim::TICK_RATE * input.TimeScale();
-        for (int i = 0; i < 4 && accumulator >= 1; ++i) {
+        accumulator += std::min(4.0, elapsed * sim::TICK_RATE) * input.TimeScale();
+        while (accumulator >= 1) {
             accumulator -= 1;
             Predict();
         }
@@ -482,10 +468,17 @@ void Run(const Options& opt, ENetHost* host) {
             const double elapsed = now - previous;
             previous = now;
             if (resumed && metrics.hitchEnd < 0) {
+                if (!session.latest.serverTick || session.closing)
+                    throw std::runtime_error("no active session at resume");
+                session.hitchSession = true;
                 metrics.hitchEnd = now;
                 std::fprintf(stderr, "[%s] resumed t=%.6f\n", opt.label.c_str(), now);
             }
-            if (!session.Frame(now, elapsed)) break;
+            const bool active = session.Frame(now, elapsed);
+            if (session.hitchSession && (!active || now - metrics.hitchEnd > 3) &&
+                !session.recoveredSample)
+                throw std::runtime_error("missing post-hitch comparison in original session");
+            if (!active) break;
             if (now - session.lastReceive > 10) throw std::runtime_error("snapshot timeout");
             if (now >= opt.seconds) {
                 enet_peer_disconnect_now(session.peer, 0);

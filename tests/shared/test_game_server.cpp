@@ -308,6 +308,18 @@ void ReleaseAndWaitRespawn(Harness& h, uint8_t shooter, uint8_t victim) {
 
 } // namespace
 
+TEST(full_width_map_name_is_terminated) {
+    Harness h;
+    std::memset(h.map.name, 'x', sizeof(h.map.name));
+    h.server.Initialize(&h.transport, h.map, 1, 2);
+    h.transport.PushEvent(3, PlayerEventType::CONNECTED);
+    h.Tick(1);
+    CHECK_EQ(h.transport.mapInfos.size(), 1u);
+    const auto& name = h.transport.mapInfos[0].info.name;
+    CHECK_EQ(name[sizeof(name) - 2], 'x');
+    CHECK_EQ(name[sizeof(name) - 1], 0);
+}
+
 TEST(spectator_gets_mapinfo_only) {
     Harness h;
     h.transport.PushEvent(3, PlayerEventType::CONNECTED);

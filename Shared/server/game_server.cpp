@@ -34,6 +34,7 @@ void GameServer::Initialize(IServerTransport* transport,
     colliders_ = sim::CollidersFromMap(map);
     spawns_.assign(map.spawns.begin(), map.spawns.end());
     std::memcpy(mapInfo_.name, map.name, sizeof(mapInfo_.name));
+    mapInfo_.name[sizeof(mapInfo_.name) - 1] = 0;
     mapInfo_.checksum = mapio::CollisionChecksum(map);
     rng_.seed(rngSeed);
     minPlayers_ = minPlayers;
@@ -54,7 +55,7 @@ void GameServer::Initialize(IServerTransport* transport,
     }
 
     LogLine(LogLevel::INFO, "Loaded map '%s': %u colliders, %u spawns, checksum=%08x",
-            map.name, static_cast<unsigned>(colliders_.size()),
+            mapInfo_.name, static_cast<unsigned>(colliders_.size()),
             static_cast<unsigned>(spawns_.size()), mapInfo_.checksum);
 }
 

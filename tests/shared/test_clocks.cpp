@@ -342,7 +342,7 @@ TEST(resync_tick_saturated_lead_falls_back) {
     sim::InputClock clock;
     clock.OnSnapshot(100, -64.0f, 0, 500);
     CHECK(clock.NeedsResync());
-    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 110u);
+    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 112u);
     CHECK_EQ(clock.ResyncTick(500, 100, 0.1),
              sim::InputClock::SeedTick(100, 0.1, 1.5f));
 }
@@ -369,7 +369,7 @@ TEST(resync_behind_uses_seed_tick) {
     CHECK(clock.NeedsResync());
     // The lead looks fine, so only the behind trigger can explain a resync;
     // the lead-based formula would return clientTick + 1 (101).
-    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 110u);
+    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 112u);
 }
 
 TEST(resync_behind_wins_over_lead_trigger) {
@@ -378,7 +378,7 @@ TEST(resync_behind_wins_over_lead_trigger) {
     CHECK(clock.NeedsResync());
     // Both triggers fire; the lead formula would send the client to 90,
     // further behind, so the seed must win.
-    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 110u);
+    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 112u);
 }
 
 TEST(resync_action_table) {
@@ -414,10 +414,17 @@ TEST(stale_snapshot_changes_nothing) {
 }
 
 TEST(seed_tick) {
-    CHECK_EQ(sim::InputClock::SeedTick(1000, 0.100, 1.5f), 1010u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, 0.100, 1.5f), 1012u);
     // Lead is measured against serverTick + 1: at zero RTT the seed still
     // lands 1 + ceil(target) ticks ahead, never on the consuming tick.
     CHECK_EQ(sim::InputClock::SeedTick(100, 0.0, 1.5f), 103u);
+}
+
+TEST(seed_tick_reconnect_with_a_low_first_rtt_sample) {
+    // 104 ms measured at connect, then a 9-tick trip. Leave at least
+    // two ticks for redundancy before the lead feedback can respond.
+    CHECK(sim::InputClock::SeedTick(3070, 0.104, 1.5f) >= 3071 + 9 + 2);
+    CHECK_EQ(sim::InputClock::SeedTick(100, 0.004, 1.5f), 104u);
 }
 
 TEST(seed_tick_guards_rtt) {
@@ -425,7 +432,7 @@ TEST(seed_tick_guards_rtt) {
     CHECK_EQ(sim::InputClock::SeedTick(1000, nan, 1.5f), 1003u);
     CHECK_EQ(sim::InputClock::SeedTick(1000, -1.0, 1.5f), 1003u);
     // 1e9 s is clamped to 2 s before the ceil, so the RTT leg is 128 ticks.
-    CHECK_EQ(sim::InputClock::SeedTick(1000, 1e9, 1.5f), 1131u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, 1e9, 1.5f), 1133u);
 }
 
 TEST(interp_regular_arrivals) {
@@ -633,4 +640,26 @@ TEST(interp_delay_increase_no_stall) {
     CHECK(frames > 1000);
     CHECK(delayIncreaseFrames > 0);
     CHECK(clock.DelayTicks() > delayAfterRegular + 0.25);
+}
+
+TEST(input_clock_jitter_keeps_four_copies_in_play) {
+    sim::InputClock clock;
+    // Consecutive snapshots arriving three client ticks apart leave the
+    // third and fourth redundant copies too late at a 1.5-tick lead.
+    for (uint32_t t = 1; t <= 128; ++t) {
+        clock.OnSnapshot(t, 1.5f, 0, t + 10 + (t % 8 == 0 ? 2 : t % 8 == 1 ? 1 : 0));
+    }
+    CHECK(clock.TargetLead() >= 3.5f);
+    for (uint32_t t = 129; t < 4000; ++t) {
+        clock.OnSnapshot(t, 1.5f, 0, t + 10);
+    }
+    CHECK_EQ(clock.TargetLead(), 1.5f);
+}
+
+TEST(input_clock_gradual_arrival_jitter) {
+    sim::InputClock clock;
+    // The same two ticks of drift can accumulate over two intervals.
+    for (uint32_t t = 1; t <= 12; ++t)
+        clock.OnSnapshot(t, 1.5f, 0, t + 10 + (t % 4 == 2 ? 2 : t % 2));
+    CHECK_EQ(clock.TargetLead(), 3.5f);
 }

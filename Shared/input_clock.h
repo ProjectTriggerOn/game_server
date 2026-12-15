@@ -33,9 +33,8 @@ public:
     // p0 = ResyncTick(...); newestTick = the last tick already predicted.
     static ResyncAction ActionFor(uint32_t p0, uint32_t newestTick);
 
-    // Called after the prediction clock jumps to ResyncTick(); in-flight
-    // snapshots still carry the pre-jump lead and must not trigger a second
-    // jump.
+    // Suppress stale feedback from the next tick actually sent, including
+    // after a pause where that tick differs from ResyncTick().
     void OnResync(uint32_t newTick);
 
     uint32_t ResyncTick(uint32_t clientTick, uint32_t serverTick,
@@ -57,6 +56,8 @@ private:
     // No snapshot yet: report the initial target so TimeScale is exactly 1.
     float lead_ = 1.5f;
     uint16_t underruns_ = 0;
+    uint32_t olderClientTick_ = 0;
+    uint32_t previousClientTick_ = 0;
     uint32_t quietTicks_ = 0;
     float targetLead_ = 1.5f;
     bool needsResync_ = false;
@@ -101,6 +102,19 @@ inline void InputClock::OnSnapshot(uint32_t serverTick, float inputLead,
             }
         }
     }
+    // Frame quantization alone can move arrivals one tick apart
+    // from nominal. Two extra ticks put the last two copies at risk on
+    // similarly jittery uplinks. Reuse the normal quiet-time decay.
+    const uint32_t advance = clientTick - previousClientTick_;
+    const uint32_t pairAdvance = clientTick - olderClientTick_;
+    const bool late = previousClientTick_ && advance >= 3 && advance <= 4;
+    const bool drift = olderClientTick_ && pairAdvance >= 4 && pairAdvance <= 5;
+    if (elapsed == 1 && (late || drift) && targetLead_ <= 3.5f) {
+        targetLead_ = 3.5f;
+        quietTicks_ = 0;
+    }
+    olderClientTick_ = elapsed == 1 ? previousClientTick_ : 0;
+    previousClientTick_ = clientTick;
     underruns_ = underruns;
 
     const bool suppressed =
@@ -135,6 +149,7 @@ inline double InputClock::TimeScale() const {
 }
 
 inline void InputClock::OnResync(uint32_t newTick) {
+    previousClientTick_ = olderClientTick_ = 0;
     hasResync_ = true;
     resyncTick_ = newTick;
     needsResync_ = false;
@@ -173,8 +188,13 @@ inline uint32_t InputClock::SeedTick(uint32_t serverTick, double rttSeconds,
     const double rttTicks = std::ceil(rtt * TICK_RATE);
     const double leadTicks = std::ceil(static_cast<double>(targetLead));
     // P0 is the next tick; lead is measured against serverTick + 1.
-    return serverTick + 1u + static_cast<uint32_t>(rttTicks) +
-           static_cast<uint32_t>(leadTicks);
+    // The handshake RTT can undershoot the first input trip. Reserve one
+    // extra copy per three RTT ticks, capped at all four copies. A raised
+    // target already supplies that margin.
+    const uint32_t trip = static_cast<uint32_t>(rttTicks);
+    const uint32_t reserve = trip >= 6 ? 4u : 2u + trip / 3u;
+    const uint32_t lead = static_cast<uint32_t>(leadTicks);
+    return serverTick + 1u + trip + (lead < reserve ? reserve : lead);
 }
 
 } // namespace sim
