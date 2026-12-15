@@ -15,7 +15,6 @@
 //                       until ENet's 5-30s timeout.
 //   --scenario version  Connect with a mismatched protocol version: a
 //                       DISCONNECT carrying VERSION_MISMATCH, never MAP_INFO.
-
 #include <enet/enet.h>
 #include "lab_port.h"
 #include "protocol.h"
@@ -44,9 +43,7 @@ static const char* StateName(uint8_t s)
     }
 }
 
-//-----------------------------------------------------------------------------
 // One simulated client. Own host per peer, exactly like the real client.
-//-----------------------------------------------------------------------------
 struct TestPeer
 {
     std::string name;
@@ -180,9 +177,7 @@ struct TestPeer
     }
 };
 
-//-----------------------------------------------------------------------------
 // Pump every peer for `seconds`, calling `onTick(elapsed)` each pass.
-//-----------------------------------------------------------------------------
 template <typename F>
 static void Run(std::vector<TestPeer*>& peers, double seconds, F onTick)
 {
@@ -211,7 +206,6 @@ static int Usage(const char* program)
     return 2;
 }
 
-//=============================================================================
 int main(int argc, char** argv)
 {
     std::string scenario = "lurker";
@@ -253,7 +247,6 @@ int main(int argc, char** argv)
     bool ok = true;
     std::printf("=== session_test: %s (%s:%u) ===\n", scenario.c_str(), host.c_str(), port);
 
-    //-------------------------------------------------------------------------
     if (scenario == "lurker")
     {
         // A client parked on the title screen: the peer is open, nothing else.
@@ -270,7 +263,6 @@ int main(int argc, char** argv)
         std::printf("      snapshots received while never joined: %u\n", a.snapsBeforeJoin);
         a.Close();
     }
-    //-------------------------------------------------------------------------
     else if (scenario == "join")
     {
         // Connect at process start, join later - the real client's lifecycle.
@@ -297,7 +289,6 @@ int main(int argc, char** argv)
                     snapsAtJoin, a.snapsAfterJoin, a.localPlayerId);
         a.Close();
     }
-    //-------------------------------------------------------------------------
     else if (scenario == "phantom")
     {
         // Two clients idling on the title screen next to one real player. The
@@ -331,7 +322,6 @@ int main(int argc, char** argv)
                     t1.snapsBeforeJoin, t2.snapsBeforeJoin);
         t1.Close(); t2.Close(); j.Close();
     }
-    //-------------------------------------------------------------------------
     else if (scenario == "match")
     {
         // Two real players. MIN_PLAYERS is met, so the room must actually run:
@@ -367,7 +357,6 @@ int main(int argc, char** argv)
         p1.ReportStates();
         p1.Close(); p2.Close();
     }
-    //-------------------------------------------------------------------------
     else if (scenario == "silent")
     {
         // Alone in the room, so the match stays in WAITING, which is a warm-up
@@ -447,7 +436,32 @@ int main(int argc, char** argv)
                     firedWhileHeld, SAMPLE_A, fcA, SAMPLE_B, fcB);
         a.Close();
     }
-    //-------------------------------------------------------------------------
+    else if (scenario == "full")
+    {
+        TestPeer slots[MAX_PLAYERS], rejected, replacement;
+        std::vector<TestPeer*> peers;
+        for (auto& slot : slots) {
+            if (!slot.Open("slot", host.c_str(), port, PROTOCOL_VERSION)) return 1;
+            peers.push_back(&slot);
+        }
+        Run(peers, 1.0, [](double) {});
+        for (auto& slot : slots) ok &= slot.gotMapInfo && slot.connected;
+        if (!rejected.Open("overflow", host.c_str(), port, PROTOCOL_VERSION)) return 1;
+        peers.push_back(&rejected);
+        Run(peers, 2.0, [](double) {});
+        ok &= Check("extra peer receives SERVER_FULL before map transfer",
+                    rejected.disconnected && !rejected.gotMapInfo &&
+                    rejected.disconnectData == DisconnectReason::SERVER_FULL);
+        rejected.Close();
+        slots[0].Close();
+        Run(peers, 0.25, [](double) {});
+        if (!replacement.Open("replacement", host.c_str(), port, PROTOCOL_VERSION)) return 1;
+        peers.push_back(&replacement);
+        Run(peers, 1.0, [](double) {});
+        ok &= Check("released slot accepts a new peer", replacement.gotMapInfo);
+        replacement.Close();
+        for (auto& slot : slots) slot.Close();
+    }
     else if (scenario == "version")
     {
         // A peer speaking another protocol version must be dropped with the
@@ -472,7 +486,7 @@ int main(int argc, char** argv)
                     connectVersion, a.disconnectData);
         a.Close();
     }
-    //-------------------------------------------------------------------------
+
     else
     {
         std::printf("unknown scenario '%s'\n", scenario.c_str());

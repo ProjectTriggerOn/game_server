@@ -5,8 +5,8 @@ CXXFLAGS += -IShared
 DEPFLAGS = -MMD -MP
 
 SRCS = main.cpp Network/enet_server_network.cpp Shared/server/game_server.cpp
-OBJS = $(SRCS:.cpp=.o)
-SERVER_OBJS = $(filter-out main.o,$(OBJS))
+OBJS = $(patsubst %.cpp,build/obj/%.o,$(SRCS))
+SERVER_OBJS = $(filter-out build/obj/main.o,$(OBJS))
 TARGET = game_server
 
 TEST_SRCS = tests/test_main.cpp $(wildcard tests/shared/*.cpp) $(wildcard tests/server/*.cpp)
@@ -28,7 +28,8 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CXX) $(OBJS) -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
-%.o: %.cpp
+build/obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 build/obj/tests/test_main.o: tests/test_main.cpp
@@ -60,10 +61,10 @@ $(DIGEST_BIN): $(DIGEST_SRC) $(SHARED_HEADERS)
 
 tools: $(TOOLS)
 
-session_test: tools/session_test.cpp
+session_test: tools/session_test.cpp tools/lab_port.h $(SHARED_HEADERS)
 	$(CXX) $(CXXFLAGS) $< -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
-floodtest: tools/flood_client.cpp
+floodtest: tools/flood_client.cpp tools/lab_port.h $(SHARED_HEADERS)
 	$(CXX) $(CXXFLAGS) $< -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
 bot_client: tools/bot_client.cpp tools/lab_port.h $(SHARED_HEADERS)

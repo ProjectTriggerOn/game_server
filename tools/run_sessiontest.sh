@@ -1,5 +1,5 @@
 #!/bin/sh
-# Server lifecycle conformance suite over loopback. Seven things a dedicated
+# Server lifecycle conformance suite over loopback. Eight things a dedicated
 # server must get right before anyone can play on it:
 #
 #   1. bind      A server that cannot take its port MUST die, not pretend.
@@ -16,8 +16,8 @@
 #   7. version   A peer speaking another protocol version is dropped with
 #                DisconnectReason::VERSION_MISMATCH and never sees MAP_INFO.
 #
+#   8. full      One extra connection gets SERVER_FULL, then a slot reopens.
 # Usage: tools/run_sessiontest.sh [port]   (default 7901; only 7900-7999)
-#=============================================================================
 set -u
 
 PORT="${1:-7901}"
@@ -55,11 +55,9 @@ trap 'exit 143' TERM
 
 echo "===== server session suite | port=$PORT | map=$MAP ====="
 
-#-----------------------------------------------------------------------------
 # 1. bind: the second server on a taken port must exit 1 with the diagnostic.
-#-----------------------------------------------------------------------------
 echo
-echo "--- [1/7] bind: a server that cannot take its port must exit 1 with the diagnostic"
+echo "--- [1/8] bind: a server that cannot take its port must exit 1 with the diagnostic"
 "$SRV" --port="$PORT" --map="$MAP" > "$LOGDIR/server.log" 2>&1 &
 S1=$!
 sleep 2
@@ -96,32 +94,34 @@ else
     fi
 fi
 
-#-----------------------------------------------------------------------------
 # 2-7. connect/join split and version gate, against the healthy first server.
-#-----------------------------------------------------------------------------
 echo
-echo "--- [2/7] lurker"
+echo "--- [2/8] lurker"
 "$TEST" --scenario lurker --port "$PORT" --secs 8 || FAILED=1
 
 echo
-echo "--- [3/7] join"
+echo "--- [3/8] join"
 "$TEST" --scenario join --port "$PORT" --secs 8 || FAILED=1
 
 echo
-echo "--- [4/7] phantom"
+echo "--- [4/8] phantom"
 "$TEST" --scenario phantom --port "$PORT" --secs 16 || FAILED=1
 
 echo
-echo "--- [5/7] match"
+echo "--- [5/8] match"
 "$TEST" --scenario match --port "$PORT" || FAILED=1
 
 echo
-echo "--- [6/7] silent"
+echo "--- [6/8] silent"
 "$TEST" --scenario silent --port "$PORT" || FAILED=1
 
 echo
-echo "--- [7/7] version"
+echo "--- [7/8] version"
 "$TEST" --scenario version --port "$PORT" --version 1 || FAILED=1
+
+echo
+echo "--- [8/8] full"
+"$TEST" --scenario full --port "$PORT" || FAILED=1
 
 kill "$S1" 2>/dev/null
 wait "$S1" 2>/dev/null

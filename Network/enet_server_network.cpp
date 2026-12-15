@@ -33,7 +33,8 @@ bool ENetServerNetwork::Initialize(uint16_t port) {
     address.host = ENET_HOST_ANY;
     address.port = m_Port;
 
-    m_pHost = enet_host_create(&address, MAX_PLAYERS, 2, 0, 0);
+    // One extra handshake slot lets a full room return SERVER_FULL.
+    m_pHost = enet_host_create(&address, MAX_PLAYERS + 1, 2, 0, 0);
     if (m_pHost == nullptr) {
         SLOG_ERROR("Failed to create ENet server host on port %u.",
                    static_cast<unsigned>(m_Port));
@@ -232,7 +233,10 @@ void ENetServerNetwork::SendSnapshot(uint8_t playerId,
     if (packet == nullptr) {
         return;
     }
-    enet_peer_send(it->second, 1, packet);
+    if (enet_peer_send(it->second, 1, packet) != 0) {
+        enet_packet_destroy(packet);
+        return;
+    }
     ++m_TotalSnapshotsSent;
 }
 
@@ -251,7 +255,10 @@ void ENetServerNetwork::SendMapInfo(uint8_t playerId, const MapInfo& info) {
     if (packet == nullptr) {
         return;
     }
-    enet_peer_send(it->second, 1, packet);
+    if (enet_peer_send(it->second, 1, packet) != 0) {
+        enet_packet_destroy(packet);
+        return;
+    }
 }
 
 void ENetServerNetwork::Flush() {
