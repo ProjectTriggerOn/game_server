@@ -1,10 +1,27 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <ostream>
 
 #include "../test_util.h"
 #include "input_clock.h"
 #include "interp_clock.h"
+
+namespace sim {
+
+std::ostream& operator<<(std::ostream& os, InputClock::ResyncAction action) {
+    switch (action) {
+    case InputClock::ResyncAction::JUMP:
+        return os << "JUMP";
+    case InputClock::ResyncAction::PAUSE:
+        return os << "PAUSE";
+    case InputClock::ResyncAction::RENUMBER:
+        return os << "RENUMBER";
+    }
+    return os << "?";
+}
+
+} // namespace sim
 
 namespace {
 
@@ -317,14 +334,15 @@ TEST(resync_tick_lead_based) {
     sim::InputClock clock;
     clock.OnSnapshot(100, -2.4f, 0, 500);
     CHECK(clock.NeedsResync());
-    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 504u);
+    // P0 is the next tick to predict: 500 + 1 + lround(1.5 - (-2.4)).
+    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 505u);
 }
 
 TEST(resync_tick_saturated_lead_falls_back) {
     sim::InputClock clock;
     clock.OnSnapshot(100, -64.0f, 0, 500);
     CHECK(clock.NeedsResync());
-    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 109u);
+    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 110u);
     CHECK_EQ(clock.ResyncTick(500, 100, 0.1),
              sim::InputClock::SeedTick(100, 0.1, 1.5f));
 }
@@ -333,8 +351,16 @@ TEST(resync_tick_jump_back) {
     sim::InputClock clock;
     clock.OnSnapshot(100, 12.0f, 0, 500);
     CHECK(clock.NeedsResync());
-    // lround(1.5 - 12) = -11, added through the int32 -> uint32 wrap.
-    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 489u);
+    // lround(1.5 - 12) = -11; +1 because the result is the next tick.
+    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 490u);
+}
+
+TEST(resync_tick_lead_rounds_half_away) {
+    sim::InputClock clock;
+    clock.OnSnapshot(100, 10.0f, 0, 500);
+    CHECK(clock.NeedsResync());
+    // 500 + 1 + lround(1.5 - 10) = 501 - 9; lround(-8.5) is half away from 0.
+    CHECK_EQ(clock.ResyncTick(500, 100, 0.1), 492u);
 }
 
 TEST(resync_behind_uses_seed_tick) {
@@ -342,17 +368,39 @@ TEST(resync_behind_uses_seed_tick) {
     clock.OnSnapshot(100, 1.5f, 0, 100);
     CHECK(clock.NeedsResync());
     // The lead looks fine, so only the behind trigger can explain a resync;
-    // the lead-based formula would return clientTick (100).
-    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 109u);
+    // the lead-based formula would return clientTick + 1 (101).
+    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 110u);
 }
 
 TEST(resync_behind_wins_over_lead_trigger) {
     sim::InputClock clock;
     clock.OnSnapshot(100, 12.0f, 0, 100);
     CHECK(clock.NeedsResync());
-    // Both triggers fire; the lead formula would send the client to 89,
+    // Both triggers fire; the lead formula would send the client to 90,
     // further behind, so the seed must win.
-    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 109u);
+    CHECK_EQ(clock.ResyncTick(100, 100, 0.1), 110u);
+}
+
+TEST(resync_action_table) {
+    using Action = sim::InputClock::ResyncAction;
+    struct Case {
+        uint32_t p0;
+        uint32_t newestTick;
+        Action expected;
+    };
+    const Case cases[] = {
+        {1002, 1000, Action::JUMP},                  // N+2: fill one tick
+        {1001, 1000, Action::JUMP},                  // N+1: nothing to fill
+        {1000, 1000, Action::PAUSE},                 // d = 1
+        {985, 1000, Action::PAUSE},                  // d = 16
+        {984, 1000, Action::RENUMBER},               // d = 17
+        {0xFFFFFFF5u, 0xFFFFFFF0u, Action::JUMP},    // wrapped N+5
+        {0xFFFFFFFEu, 3u, Action::PAUSE},            // d = 6
+    };
+    for (const Case& testCase : cases) {
+        CHECK_EQ(sim::InputClock::ActionFor(testCase.p0, testCase.newestTick),
+                 testCase.expected);
+    }
 }
 
 TEST(stale_snapshot_changes_nothing) {
@@ -366,15 +414,18 @@ TEST(stale_snapshot_changes_nothing) {
 }
 
 TEST(seed_tick) {
-    CHECK_EQ(sim::InputClock::SeedTick(1000, 0.100, 1.5f), 1009u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, 0.100, 1.5f), 1010u);
+    // Lead is measured against serverTick + 1: at zero RTT the seed still
+    // lands 1 + ceil(target) ticks ahead, never on the consuming tick.
+    CHECK_EQ(sim::InputClock::SeedTick(100, 0.0, 1.5f), 103u);
 }
 
 TEST(seed_tick_guards_rtt) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    CHECK_EQ(sim::InputClock::SeedTick(1000, nan, 1.5f), 1002u);
-    CHECK_EQ(sim::InputClock::SeedTick(1000, -1.0, 1.5f), 1002u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, nan, 1.5f), 1003u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, -1.0, 1.5f), 1003u);
     // 1e9 s is clamped to 2 s before the ceil, so the RTT leg is 128 ticks.
-    CHECK_EQ(sim::InputClock::SeedTick(1000, 1e9, 1.5f), 1130u);
+    CHECK_EQ(sim::InputClock::SeedTick(1000, 1e9, 1.5f), 1131u);
 }
 
 TEST(interp_regular_arrivals) {

@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <ostream>
 #include <vector>
 
 #include "../test_util.h"
@@ -24,9 +25,24 @@ constexpr int64_t kFrameNs = 8'333'333;    // 1/120 s client frame
 constexpr int64_t kOneWayNs = 50'000'000;  // RTT 100 ms
 constexpr int64_t kRunNs = 10'000'000'000;
 constexpr int64_t kSecondNs = 1'000'000'000;
-constexpr double kRttSeconds = 0.1;
 
 Clock::time_point At(int64_t ns) { return Clock::time_point{} + Ns(ns); }
+
+// Which caller branch a resync took: P0 ahead of the next tick, a pause that
+// keeps the numbering, or a renumber back to P0 on a saturated seed.
+enum class ResyncPath { kJumpForward, kPause, kRenumber };
+
+std::ostream& operator<<(std::ostream& os, ResyncPath path) {
+    switch (path) {
+    case ResyncPath::kJumpForward:
+        return os << "jump";
+    case ResyncPath::kPause:
+        return os << "pause";
+    case ResyncPath::kRenumber:
+        return os << "renumber";
+    }
+    return os << "?";
+}
 
 struct QueuedPacket {
     int64_t readyNs;
@@ -43,8 +59,10 @@ struct QueuedSnapshot {
 struct ResyncRecord {
     int64_t wallNs;
     uint32_t previousTick;
-    uint32_t newTick;
+    uint32_t newTick;  // P: the next tick actually predicted
     uint32_t serverTick;
+    ResyncPath path;
+    uint32_t pausedTicks;
 };
 
 struct SnapshotRecord {
@@ -88,9 +106,21 @@ public:
         hitchEnd_ = endNs;
     }
 
+    void StartOneWay(int64_t ns) { oneWayNs_ = ns; }
+
+    // Packets already queued keep the arrival time computed at send; the FIFO
+    // delay line never lets a newer packet overtake them.
+    void DropOneWayAt(int64_t atNs, int64_t ns) {
+        dropAtNs_ = atNs;
+        dropOneWayNs_ = ns;
+    }
+
     void RunTo(int64_t endNs) {
         for (int64_t frameNs = 0; frameNs <= endNs; frameNs += kFrameNs) {
             nowNs_ = frameNs;
+            if (dropAtNs_ >= 0 && frameNs >= dropAtNs_) {
+                oneWayNs_ = dropOneWayNs_;
+            }
             const bool clientStalled =
                 frameNs >= stallStart_ && frameNs < stallEnd_;
             const bool serverHitched =
@@ -127,6 +157,21 @@ public:
         return count;
     }
 
+    size_t ResyncCountAfter(int64_t ns, ResyncPath path) const {
+        size_t count = 0;
+        for (const ResyncRecord& resync : resyncs_) {
+            if (resync.wallNs >= ns && resync.path == path) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    ResyncPath LastResyncPath() const { return resyncs_.back().path; }
+    uint32_t LastPauseTicks() const { return resyncs_.back().pausedTicks; }
+    float FinalSmoothedLead() const { return input_.SmoothedLead(); }
+    float TargetLead() const { return inputClock_.TargetLead(); }
+
     // Wall time of the newest tick whose command was not a clean stored one.
     int64_t LastNotStoredNs() const {
         for (size_t i = takes_.size(); i-- > 0;) {
@@ -161,6 +206,10 @@ public:
     uint32_t LastServerTick() const { return serverNextTick_ - 1; }
 
 private:
+    double RttSeconds() const {
+        return 2.0 * static_cast<double>(oneWayNs_) / 1.0e9;
+    }
+
     void DrainServerInputs() {
         while (!toServer_.empty() && toServer_.front().readyNs <= nowNs_) {
             input_.AddPacket(toServer_.front().packet, serverNextTick_);
@@ -176,7 +225,7 @@ private:
         ++serverNextTick_;
 
         QueuedSnapshot snapshot{};
-        snapshot.readyNs = nowNs_ + kOneWayNs;
+        snapshot.readyNs = nowNs_ + oneWayNs_;
         snapshot.serverTick = tick;
         snapshot.lead = input_.SmoothedLead();
         snapshot.underruns = input_.Underruns();
@@ -222,14 +271,32 @@ private:
         const bool needsResync = inputClock_.NeedsResync();
         snapshots_.push_back({nowNs_, snapshot.serverTick, needsResync});
         if (needsResync) {
-            const uint32_t newTick =
-                inputClock_.ResyncTick(clientTick, snapshot.serverTick,
-                                       kRttSeconds);
+            const uint32_t p0 = inputClock_.ResyncTick(
+                clientTick, snapshot.serverTick, RttSeconds());
             const bool firstSync = !synced_;
-            Jump(newTick, firstSync);
-            inputClock_.OnResync(newTick);
-            resyncs_.push_back({nowNs_, clientTick, newTick,
-                                snapshot.serverTick});
+            uint32_t predicted = p0;
+            ResyncPath path = ResyncPath::kJumpForward;
+            uint32_t paused = 0;
+            switch (sim::InputClock::ActionFor(p0, newestTick_)) {
+            case sim::InputClock::ResyncAction::JUMP:
+                Jump(p0, firstSync);
+                break;
+            case sim::InputClock::ResyncAction::PAUSE:
+                // The server already holds these ticks; hold the accumulator
+                // instead of renumbering.
+                path = ResyncPath::kPause;
+                paused = newestTick_ + 1 - p0;
+                tickAccumulator_ -= static_cast<double>(paused);
+                predicted = newestTick_ + 1;
+                break;
+            case sim::InputClock::ResyncAction::RENUMBER:
+                path = ResyncPath::kRenumber;
+                Jump(p0, firstSync);
+                break;
+            }
+            inputClock_.OnResync(predicted);
+            resyncs_.push_back({nowNs_, clientTick, predicted,
+                                snapshot.serverTick, path, paused});
             synced_ = true;
         }
     }
@@ -279,7 +346,7 @@ private:
             packet.cmds[index] = kept;
             ++index;
         }
-        toServer_.push_back({nowNs_ + kOneWayNs, packet});
+        toServer_.push_back({nowNs_ + oneWayNs_, packet});
     }
 
     TickClock serverClock_;
@@ -300,6 +367,9 @@ private:
     bool hasLastReal_ = false;
 
     int64_t nowNs_ = 0;
+    int64_t oneWayNs_ = kOneWayNs;
+    int64_t dropAtNs_ = -1;
+    int64_t dropOneWayNs_ = 0;
     int64_t stallStart_ = kRunNs + 1;
     int64_t stallEnd_ = kRunNs + 1;
     int64_t hitchStart_ = kRunNs + 1;
@@ -317,6 +387,7 @@ TEST(closed_loop_fixed_100ms) {
     // One resync: the initial seed. Nothing after it.
     CHECK_EQ(loop.TotalResyncs(), 1u);
     CHECK_EQ(loop.ResyncCountAfter(0), 1u);
+    CHECK_EQ(loop.LastResyncPath(), ResyncPath::kJumpForward);
 
     const int64_t recoveredNs = loop.RecoveredNs();
     CHECK(recoveredNs >= 0);
@@ -326,6 +397,30 @@ TEST(closed_loop_fixed_100ms) {
     CHECK(!loop.NeedsResyncNow());
     CHECK_EQ(loop.ServerUnderruns(), 0);
     CHECK(loop.LastServerTick() >= 600u);
+}
+
+TEST(closed_loop_zero_rtt_steady) {
+    // Zero one-way delay: the seed lands at lead ~1.0 without the SeedTick
+    // margin, so 120 fps quantization keeps making clientTick == serverTick
+    // and a fresh seed reproduces the same lead under the resync suppression.
+    LeadLoop loop;
+    loop.StartOneWay(0);
+    loop.RunTo(20 * kSecondNs);
+
+    // One startup seed, then nothing: the fixed seed lands inside the lead
+    // deadband and the behind trigger never fires again.
+    CHECK_EQ(loop.TotalResyncs(), 1u);
+    CHECK_EQ(loop.LastResyncPath(), ResyncPath::kJumpForward);
+
+    const int64_t recoveredNs = loop.RecoveredNs();
+    CHECK(recoveredNs >= 0);
+    CHECK(recoveredNs <= kSecondNs);
+    CHECK(!loop.NeedsResyncAfter(recoveredNs));
+    CHECK(!loop.NeedsResyncNow());
+    CHECK_EQ(loop.ServerUnderruns(), 0u);
+    const float lead = loop.FinalSmoothedLead();
+    CHECK(lead >= loop.TargetLead() - 0.25f);
+    CHECK(lead <= loop.TargetLead() + 0.5f);
 }
 
 TEST(closed_loop_client_stall_recovers) {
@@ -338,6 +433,7 @@ TEST(closed_loop_client_stall_recovers) {
     // Startup seed plus exactly one resync for the stall.
     CHECK_EQ(loop.TotalResyncs(), 2u);
     CHECK_EQ(loop.ResyncCountAfter(kStallStart), 1u);
+    CHECK_EQ(loop.LastResyncPath(), ResyncPath::kJumpForward);
 
     const int64_t recoveredNs = loop.RecoveredNs();
     // Non-vacuous: the recovery point is at or after the disturbance, and the
@@ -361,6 +457,9 @@ TEST(closed_loop_server_hitch_recovers) {
     CHECK_EQ(loop.CatchupAtResume(), TickClock::MAX_CATCHUP);
     CHECK_EQ(loop.TotalResyncs(), 2u);
     CHECK_EQ(loop.ResyncCountAfter(kHitchStart), 1u);
+    // A 1 s hitch leaves a ~57-tick backward distance, past the 16-tick pause
+    // bound, so the client renumbers back to P0 instead of pausing.
+    CHECK_EQ(loop.LastResyncPath(), ResyncPath::kRenumber);
 
     const int64_t recoveredNs = loop.RecoveredNs();
     // The hitch resync is the recovery point (there are no bad Takes after
@@ -369,9 +468,36 @@ TEST(closed_loop_server_hitch_recovers) {
     CHECK(recoveredNs <= kHitchEnd + kSecondNs);
     CHECK(!loop.NeedsResyncAfter(recoveredNs));
     CHECK(!loop.NeedsResyncNow());
+    CHECK_EQ(loop.ServerUnderruns(), 0);
     // Wall time yields 639 deadlines over this 10 s run; the hitch skips 64 of
     // them and the capped batch repays 4, so the exact model ends at 578 ticks
     // (61 behind wall). A +/-3 window absorbs the frame/deadline phase.
     CHECK(loop.LastServerTick() >= 575u);
     CHECK(loop.LastServerTick() <= 581u);
+}
+
+TEST(closed_loop_rtt_drop_pauses) {
+    // One-way 250 -> 25 ms: the lead rises by ~14 ticks, inside the 16-tick
+    // pause bound, so the drop must resolve as exactly one pause.
+    constexpr int64_t kDropNs = 4 * kSecondNs;
+    constexpr int64_t kSlowOneWayNs = 250'000'000;
+    constexpr int64_t kFastOneWayNs = 25'000'000;
+    LeadLoop loop;
+    loop.StartOneWay(kSlowOneWayNs);
+    loop.DropOneWayAt(kDropNs, kFastOneWayNs);
+    loop.RunTo(kRunNs);
+
+    // Startup seed plus exactly one resync for the drop.
+    CHECK_EQ(loop.TotalResyncs(), 2u);
+    CHECK_EQ(loop.ResyncCountAfter(kDropNs), 1u);
+    CHECK_EQ(loop.ResyncCountAfter(kDropNs, ResyncPath::kPause), 1u);
+    CHECK_EQ(loop.LastResyncPath(), ResyncPath::kPause);
+    CHECK(loop.LastPauseTicks() > 0);
+
+    // The pause keeps the server's buffer fed: no underrun or stale Take from
+    // the drop to the end of the run.
+    CHECK(loop.LastNotStoredNs() < kDropNs);
+    CHECK(!loop.NeedsResyncAfter(loop.RecoveredNs()));
+    CHECK(!loop.NeedsResyncNow());
+    CHECK_NEAR(loop.FinalSmoothedLead(), loop.TargetLead(), 1.0);
 }

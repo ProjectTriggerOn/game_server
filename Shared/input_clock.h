@@ -24,6 +24,15 @@ public:
 
     bool NeedsResync() const { return needsResync_; }
 
+    enum class ResyncAction : uint8_t { JUMP, PAUSE, RENUMBER };
+
+    // Pausing is clean only while the server still holds every predicted
+    // command; its input buffer is 32 ticks, so half is the safe bound.
+    static constexpr uint32_t MAX_PAUSE_TICKS = 16;
+
+    // p0 = ResyncTick(...); newestTick = the last tick already predicted.
+    static ResyncAction ActionFor(uint32_t p0, uint32_t newestTick);
+
     // Called after the prediction clock jumps to ResyncTick(); in-flight
     // snapshots still carry the pre-jump lead and must not trigger a second
     // jump.
@@ -38,6 +47,10 @@ public:
 private:
     static constexpr uint32_t RELAX_TICKS = TICK_RATE * 5;
     static constexpr uint32_t RESYNC_SUPPRESS_TICKS = 8;
+
+    bool LeadBranch() const {
+        return leadResync_ && std::fabs(static_cast<double>(lead_)) < 64.0;
+    }
 
     bool hasSnapshot_ = false;
     uint32_t serverTick_ = 0;
@@ -129,12 +142,24 @@ inline void InputClock::OnResync(uint32_t newTick) {
 
 inline uint32_t InputClock::ResyncTick(uint32_t clientTick, uint32_t serverTick,
                                        double rttSeconds) const {
-    if (leadResync_ && std::fabs(static_cast<double>(lead_)) < 64.0) {
+    // The result is P0, the next tick to predict, in both branches.
+    if (LeadBranch()) {
         const long delta = std::lround(static_cast<double>(targetLead_) -
                                        static_cast<double>(lead_));
-        return clientTick + static_cast<uint32_t>(static_cast<int32_t>(delta));
+        return clientTick + 1u +
+               static_cast<uint32_t>(static_cast<int32_t>(delta));
     }
     return SeedTick(serverTick, rttSeconds, targetLead_);
+}
+
+inline InputClock::ResyncAction InputClock::ActionFor(uint32_t p0,
+                                                      uint32_t newestTick) {
+    if (TickNewer(p0, newestTick)) {
+        return ResyncAction::JUMP;
+    }
+    const uint32_t distance = newestTick + 1u - p0;
+    return distance <= MAX_PAUSE_TICKS ? ResyncAction::PAUSE
+                                       : ResyncAction::RENUMBER;
 }
 
 inline uint32_t InputClock::SeedTick(uint32_t serverTick, double rttSeconds,
@@ -147,7 +172,8 @@ inline uint32_t InputClock::SeedTick(uint32_t serverTick, double rttSeconds,
     }
     const double rttTicks = std::ceil(rtt * TICK_RATE);
     const double leadTicks = std::ceil(static_cast<double>(targetLead));
-    return serverTick + static_cast<uint32_t>(rttTicks) +
+    // P0 is the next tick; lead is measured against serverTick + 1.
+    return serverTick + 1u + static_cast<uint32_t>(rttTicks) +
            static_cast<uint32_t>(leadTicks);
 }
 
