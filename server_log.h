@@ -1,11 +1,4 @@
 #pragma once
-//=============================================================================
-// server_log.h
-//
-// Minimal leveled, timestamped logger for the dedicated server.
-// Header-only; auto-flushes stdout so logs survive a crash.
-//=============================================================================
-
 #include <cstdarg>
 #include <cstdio>
 #include <chrono>

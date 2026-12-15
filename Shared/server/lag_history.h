@@ -2,8 +2,8 @@
 
 #include <cstdint>
 
-#include "sim_config.h"
-#include "sim_math.h"
+#include "../sim_config.h"
+#include "../sim_math.h"
 
 // Per-player position ring for lag compensation. The record for tick N is
 // written after tick N's physics, so a shooter's viewTick maps back to exactly

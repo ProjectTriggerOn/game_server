@@ -20,7 +20,7 @@ Push-Location $repo
 try {
     New-Item -ItemType Directory -Force 'build\msvc' | Out-Null
 
-    cmd /c "call `"$vcvars`" && cl $clFlags tests\test_main.cpp tests\shared\*.cpp /Fo:build\msvc\ /Fe:build\msvc\shared_tests.exe"
+    cmd /c "call `"$vcvars`" && cl $clFlags tests\test_main.cpp tests\shared\*.cpp Shared\server\game_server.cpp /Fo:build\msvc\ /Fe:build\msvc\shared_tests.exe"
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

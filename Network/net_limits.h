@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstddef>
 
+#include "protocol.h"
+
 namespace NetLimits
 {
     //-------------------------------------------------------------------------
@@ -40,11 +42,12 @@ namespace NetLimits
     // Host maximumPacketSize cap (ENet default is 32MB). It applies to
     // packets SENT OR RECEIVED, so it must be >= the largest packet the server
     // sends (a Snapshot, 1 + sizeof(Snapshot)) or enet_peer_send would silently
-    // reject snapshots — a static_assert in enet_server_network.cpp guards this.
-    // Kept below the MTU (1392) so nothing legit ever fragments, which bounds the
-    // fragment-reassembly buffer an attacker could otherwise force ENet to
-    // allocate (up to 32MB). Inbound enforcement lives in ENet's
-    // prebuilt lib, so it is not verifiable from source here.
+    // reject snapshots. Kept below the MTU (1392) so nothing legit ever
+    // fragments, which bounds the fragment-reassembly buffer an attacker could
+    // otherwise force ENet to allocate.
     //-------------------------------------------------------------------------
     constexpr size_t MAX_PACKET_BYTES = 1024;
+
+    static_assert(MAX_PACKET_BYTES >= 1 + sizeof(Snapshot),
+                  "MAX_PACKET_BYTES too small for Snapshot");
 }

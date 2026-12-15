@@ -4,8 +4,9 @@ CXXFLAGS = $(SIM_FLAGS) -INetwork -IThirdParty/enet/include
 CXXFLAGS += -IShared
 DEPFLAGS = -MMD -MP
 
-SRCS = main.cpp Network/enet_server_network.cpp Network/game_server.cpp
+SRCS = main.cpp Network/enet_server_network.cpp Shared/server/game_server.cpp
 OBJS = $(SRCS:.cpp=.o)
+SERVER_OBJS = $(filter-out main.o,$(OBJS))
 TARGET = game_server
 
 TEST_SRCS = tests/test_main.cpp $(wildcard tests/shared/*.cpp) $(wildcard tests/server/*.cpp)
@@ -42,11 +43,11 @@ build/obj/tests/server/%.o: tests/server/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(SERVER_TEST_FLAGS) -c $< -o $@
 
-# Test units only: v1 server objects must stay out until the v2 port, because
-# they would collide with Shared/ on the same type names at link time.
-$(TEST_BIN): $(TEST_OBJS)
+# The tests exercise the v2 GameServer, so they link the server objects (all
+# but main.o). The v1 tool sources are not built.
+$(TEST_BIN): $(TEST_OBJS) $(SERVER_OBJS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(TEST_OBJS) -o $@ -LThirdParty/enet/lib -lenet -lpthread
+	$(CXX) $(TEST_OBJS) $(SERVER_OBJS) -o $@ -LThirdParty/enet/lib -lenet -lpthread
 
 test: $(TEST_BIN)
 	./$(TEST_BIN)

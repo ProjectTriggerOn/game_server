@@ -3,10 +3,10 @@
 #include <cmath>
 #include <cstdint>
 
-#include "protocol.h"
-#include "sim_config.h"
-#include "sim_player.h"
-#include "sim_types.h"
+#include "../protocol.h"
+#include "../sim_config.h"
+#include "../sim_player.h"
+#include "../sim_types.h"
 
 // One tick-indexed ring per player. The server consumes exactly the command
 // numbered for the tick it is running; a gap repeats the last real command

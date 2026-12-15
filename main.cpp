@@ -1,116 +1,106 @@
-//=============================================================================
-// main.cpp
-//
-// Game Server entry point (console application).
-// Runs a dedicated server with 32Hz tick rate using ENet networking.
-//=============================================================================
+// Server entry point. Loads the map, opens the ENet transport and runs the
+// authoritative game loop.
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
 
 #include "enet_server_network.h"
-#include "game_server.h"
+#include "map_io.h"
+#include "server/game_server.h"
 #include "server_log.h"
-#include <cstdio>
-#include <chrono>
-#include <thread>
-#include <csignal>
-#include <cstring>
+#include "sim_config.h"
 
 static volatile bool g_Running = true;
 
-void SignalHandler(int)
-{
-    g_Running = false;
+static void SignalHandler(int) { g_Running = false; }
+
+static void LogSink(LogLevel level, const char* line) {
+    if (level == LogLevel::WARN) {
+        SLOG_WARN("%s", line);
+    } else {
+        SLOG_INFO("%s", line);
+    }
 }
 
-int main(int argc, char* argv[])
-{
-    // Handle Ctrl+C for graceful shutdown
+int main(int argc, char* argv[]) {
     std::signal(SIGINT, SignalHandler);
 
     uint16_t port = 7777;
-    // The yard is the shipping map, so it is what a bare `game_server` serves.
-    // The image carries default.map too (--map=default.map) — it is the small
-    // engine-test box, not something a player should land in by accident.
-    // Deployed next to the server binary; see the Dockerfile.
     const char* mapPath = "yard.map";
-
-    // Parse optional args: --port=XXXX  --map=path
-    for (int i = 1; i < argc; i++)
-    {
-        if (strncmp(argv[i], "--port=", 7) == 0)
-            port = static_cast<uint16_t>(atoi(argv[i] + 7));
-        else if (strncmp(argv[i], "--map=", 6) == 0)
+    for (int i = 1; i < argc; i++) {
+        if (std::strncmp(argv[i], "--port=", 7) == 0) {
+            port = static_cast<uint16_t>(std::atoi(argv[i] + 7));
+        } else if (std::strncmp(argv[i], "--map=", 6) == 0) {
             mapPath = argv[i] + 6;
+        }
     }
 
-    printf("========================================\n");
-    printf("  TriggerOn Game Server v2.0.1\n");
-    printf("  Tick Rate: 32Hz\n");
-    printf("  Port: %u\n", port);
-    printf("========================================\n");
+    std::printf("========================================\n");
+    std::printf("  TriggerOn Game Server v2.0.1\n");
+    std::printf("  Tick Rate: 64Hz\n");
+    std::printf("  Port: %u\n", static_cast<unsigned>(port));
+    std::printf("========================================\n");
 
-    // Initialize network
+    mapio::MapData map;
+    if (!mapio::Read(mapPath, map)) {
+        SLOG_WARN("WARNING: --map missing/unreadable ('%s'); running with an "
+                  "empty map",
+                  mapPath);
+    }
+
+    SetLogSink(LogSink);
+
     ENetServerNetwork network;
-    network.SetPort(port);
-    network.Initialize();
-    if (!network.IsListening())
-    {
-        // Nothing below this point can do anything useful without a socket, and
-        // a server that keeps ticking anyway is worse than one that dies: the
-        // console fills with reassuring "Running." / "Clients: 0" lines and the
-        // single ERROR scrolls away, so the operator debugs the client while
-        // the real problem is that something else holds the port.
-        SLOG_ERROR("Cannot serve on UDP port %u - already in use? "
-                   "(stale container, a second game_server, or another service)", port);
+    if (!network.Initialize(port)) {
+        SLOG_ERROR("Cannot serve on UDP port %u - already in use? (stale "
+                   "container, a second game_server, or another service)",
+                   static_cast<unsigned>(port));
         return 1;
     }
 
-    // Initialize game server logic
     GameServer server;
-    server.Initialize(&network, mapPath);
+    server.Initialize(&network, map, 1, MatchConfig::MIN_PLAYERS);
 
     SLOG_INFO("Running. Press Ctrl+C to stop.");
 
-    // Server main loop
-    auto lastTime = std::chrono::high_resolution_clock::now();
+    auto lastTime = std::chrono::steady_clock::now();
+    double accumulator = 0.0;
     uint32_t lastReportedTick = 0;
-    double maxWorkMs = 0.0;   // longest PollEvents+Update this report window (overrun visibility)
-
-    while (g_Running)
-    {
-        auto now = std::chrono::high_resolution_clock::now();
+    while (g_Running) {
+        const auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - lastTime).count();
         lastTime = now;
+        // A hitch must not become a burst: cap the pending ticks, as v1 did.
+        const double maxDelta = 4.0 * static_cast<double>(sim::TICK_DT);
+        if (dt > maxDelta) {
+            dt = maxDelta;
+        }
+        accumulator += dt;
 
-        // Poll network events (receive packets, handle connections) and run
-        // server tick(s) at 32Hz. Measure this work so a flood-induced overrun
-        // (work exceeding the 31.25ms tick duration) is visible in the status line.
-        network.PollEvents();
-        server.Update(dt);
-        double workMs = std::chrono::duration<double, std::milli>(
-            std::chrono::high_resolution_clock::now() - now).count();
-        if (workMs > maxWorkMs) maxWorkMs = workMs;
-
-        // Periodic status report (every ~1 second = every 32 ticks)
-        if (server.GetCurrentTick() - lastReportedTick >= 32)
-        {
-            lastReportedTick = server.GetCurrentTick();
-            SLOG_INFO("Tick: %u | Time: %.1fs | Clients: %zu | Players: %zu | MaxWork: %.1fms",
-                server.GetCurrentTick(),
-                server.GetServerTime(),
-                network.GetConnectedClientCount(),
-                server.GetPlayerCount(),
-                maxWorkMs);
-            network.ReportRecvStatsAndReset();
-            maxWorkMs = 0.0;
+        network.PollEvents(0);
+        while (accumulator >= static_cast<double>(sim::TICK_DT)) {
+            network.RefillRecvBudgets();
+            server.RunTick();
+            accumulator -= static_cast<double>(sim::TICK_DT);
         }
 
-        // Sleep to avoid burning CPU (~1ms, well under tick duration of 31.25ms)
+        if (server.CurrentTick() - lastReportedTick >= 64) {
+            lastReportedTick = server.CurrentTick();
+            SLOG_INFO("Tick: %u | Clients: %u | Players: %u",
+                      server.CurrentTick(),
+                      static_cast<unsigned>(network.ConnectedCount()),
+                      static_cast<unsigned>(server.PlayerCount()));
+            network.ReportRecvStatsAndReset();
+        }
+
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     SLOG_INFO("Shutting down...");
-    server.Finalize();
     network.Finalize();
-
     return 0;
 }
