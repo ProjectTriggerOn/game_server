@@ -1,8 +1,36 @@
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 #include "../test_util.h"
 #include "protocol.h"
+
+namespace {
+
+constexpr double kTestTwoPi = 6.28318530717958647692;
+
+double WrapYawForTest(double yaw) {
+    double wrapped = std::fmod(yaw, kTestTwoPi);
+    if (wrapped < 0.0) {
+        wrapped += kTestTwoPi;
+    }
+    return wrapped;
+}
+
+void CheckYawRoundTrip(float yaw) {
+    const double expected = WrapYawForTest(static_cast<double>(yaw));
+    const double got =
+        static_cast<double>(DequantizeYaw16(QuantizeYaw16(yaw)));
+    CHECK(got >= 0.0);
+    CHECK(got < kTestTwoPi);
+    double error = std::fabs(got - expected);
+    if (error > kTestTwoPi * 0.5) {
+        error = kTestTwoPi - error;
+    }
+    CHECK(error <= kTestTwoPi / 65536.0 + 1e-12);
+}
+
+} // namespace
 
 TEST(wire_sizes) {
     CHECK_EQ(PROTOCOL_VERSION, 2u);
@@ -49,6 +77,7 @@ TEST(wire_sizes) {
     CHECK_EQ(offsetof(Snapshot, hitByPlayerId), 31u);
     CHECK_EQ(offsetof(Snapshot, lastShotResult), 32u);
     CHECK_EQ(offsetof(Snapshot, lastShotSeqMod), 33u);
+    CHECK_EQ(offsetof(Snapshot, localSpawnYawQ), 34u);
     CHECK_EQ(offsetof(Snapshot, recentKills), 36u);
     CHECK_EQ(offsetof(Snapshot, local), 68u);
     CHECK_EQ(offsetof(Snapshot, remotes), 140u);
@@ -88,4 +117,24 @@ TEST(tick_newer_wraps) {
     CHECK(TickNewer(0x7FFFFFFFu, 0));
     CHECK(!TickNewer(0x80000000u, 0));
     CHECK(!TickNewer(0, 0x80000000u));
+}
+
+TEST(yaw16_round_trip) {
+    CheckYawRoundTrip(0.0f);
+    CheckYawRoundTrip(sim::PI * 0.5f);
+    CheckYawRoundTrip(sim::PI);
+    CheckYawRoundTrip(-sim::PI * 0.5f); // wraps to 3pi/2
+    CheckYawRoundTrip(2.0f * sim::PI);
+    CheckYawRoundTrip(-1e-6f);
+    CheckYawRoundTrip(sim::TWO_PI - 1e-5f); // just below one full turn
+    // 2pi wraps to zero, not to 65536.
+    CHECK_EQ(QuantizeYaw16(2.0f * sim::PI), 0u);
+}
+
+TEST(yaw16_dequantizes_inside_turn) {
+    for (uint32_t q = 0; q <= 0xFFFFu; ++q) {
+        const float yaw = DequantizeYaw16(static_cast<uint16_t>(q));
+        CHECK(yaw >= 0.0f);
+        CHECK(yaw < sim::TWO_PI);
+    }
 }

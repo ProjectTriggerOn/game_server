@@ -26,6 +26,8 @@ struct PlayerSlot {
     bool joined = false;
     uint8_t team = PlayerTeam::RED;
     sim::PlayerSimState state{};
+    // The current life's spawn yaw; every snapshot broadcasts it.
+    float spawnYaw = 0.0f;
     InputBuffer input;
     LagHistory history;
     uint16_t kills = 0;

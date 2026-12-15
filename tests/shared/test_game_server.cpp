@@ -830,6 +830,77 @@ TEST(respawn_after_128_ticks) {
     CHECK_EQ(h.server.Slot(1)->state.ammo, WeaponConfig::MAG_SIZE - 1);
 }
 
+TEST(spawn_yaw_is_broadcast_every_tick) {
+    Harness h({}, 1);
+    h.Join(0);
+    h.Tick(1);
+    // Run the countdown into PLAYING so the next join happens mid-match and
+    // uses the join spawn path, not the countdown reset.
+    h.Tick(static_cast<size_t>(MatchConfig::COUNTDOWN_DURATION *
+                               static_cast<float>(sim::TICK_RATE)));
+    CHECK_EQ(h.server.MatchStateValue(), MatchState::PLAYING);
+    const Snapshot* reset = h.Last(0);
+    CHECK(reset != nullptr);
+    if (reset == nullptr) {
+        return;
+    }
+    // The countdown reset respawned player 0; the field follows that life.
+    CHECK_EQ(reset->localSpawnYawQ, QuantizeYaw16(reset->local.yaw));
+
+    // Mid-match join: BLUE spawns at (0, 0, 8) facing -2.5.
+    h.Join(1);
+    h.Tick(1);
+    const Snapshot* joined = h.Last(1);
+    CHECK(joined != nullptr);
+    if (joined == nullptr) {
+        return;
+    }
+    CHECK_NEAR(joined->local.yaw, -2.5, 1e-6);
+    CHECK_EQ(joined->localSpawnYawQ, QuantizeYaw16(-2.5f));
+
+    // Commands turn the live player; the spawn yaw does not follow.
+    h.Feed(1, NeutralCmd(1.25f, 0.2f));
+    h.Tick(1);
+    const Snapshot* turned = h.Last(1);
+    CHECK(turned != nullptr);
+    if (turned == nullptr) {
+        return;
+    }
+    CHECK_NEAR(turned->local.yaw, 1.25, 1e-6);
+    CHECK_EQ(turned->localSpawnYawQ, QuantizeYaw16(-2.5f));
+
+    // Kill player 1; while dead the camera turns, then the respawn resets it.
+    DeliverKillingShot(h, 0, 1);
+    CHECK((h.server.Slot(1)->state.flags & NetStateFlags::IS_DEAD) != 0);
+    h.Feed(1, NeutralCmd(2.0f, 0.0f));
+    h.Tick(1);
+    CHECK_NEAR(h.server.Slot(1)->state.yaw, 2.0, 1e-6);
+    ReleaseAndWaitRespawn(h, 0, 1);
+
+    const Snapshot* respawned = h.Last(1);
+    CHECK(respawned != nullptr);
+    if (respawned == nullptr) {
+        return;
+    }
+    CHECK_NEAR(respawned->local.position.z, 8.0, 1e-6);
+    CHECK_NEAR(respawned->local.yaw, -2.5, 1e-6);
+    CHECK_EQ(respawned->localSpawnYawQ, QuantizeYaw16(-2.5f));
+
+    // R+1: the first in-flight command after the respawn moves the aim, but
+    // the broadcast spawn yaw still belongs to the current life.
+    const uint32_t respawnTick = respawned->serverTick;
+    h.Feed(1, NeutralCmd(1.0f, 0.0f));
+    h.Tick(1);
+    const Snapshot* after = h.Last(1);
+    CHECK(after != nullptr);
+    if (after == nullptr) {
+        return;
+    }
+    CHECK_EQ(after->serverTick, respawnTick + 1);
+    CHECK_NEAR(after->local.yaw, 1.0, 1e-6);
+    CHECK_EQ(after->localSpawnYawQ, QuantizeYaw16(-2.5f));
+}
+
 TEST(below_min_players_rearms) {
     Harness h;
     h.StartMatch({0, 1});

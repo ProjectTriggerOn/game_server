@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #include "sim_math.h"
@@ -96,6 +98,22 @@ struct RemotePlayerState {
 static_assert(sizeof(RemotePlayerState) == 48,
               "RemotePlayerState layout is a wire contract");
 
+// 16-bit wire yaw for Snapshot.localSpawnYawQ: one full turn over the range.
+inline uint16_t QuantizeYaw16(float yaw) {
+    constexpr double kTwoPi = 6.28318530717958647692;
+    double wrapped = std::fmod(static_cast<double>(yaw), kTwoPi);
+    if (wrapped < 0.0) {
+        wrapped += kTwoPi;
+    }
+    return static_cast<uint16_t>(
+        std::lround(wrapped / kTwoPi * 65536.0) & 0xFFFF);
+}
+
+inline float DequantizeYaw16(uint16_t q) {
+    constexpr double kTwoPi = 6.28318530717958647692;
+    return static_cast<float>(static_cast<double>(q) * kTwoPi / 65536.0);
+}
+
 struct Snapshot {
     uint32_t serverTick;
     // Signed smoothed lead of the newest command in a received packet minus the
@@ -110,12 +128,16 @@ struct Snapshot {
     uint8_t localPlayerId, localTeam, matchState, winningTeam, remoteCount,
         hitByPlayerId, // 0xFF when nobody hit the recipient this tick
         lastShotResult, lastShotSeqMod;
-    uint8_t pad[2];
+    // Spawn yaw of the recipient's current life; survives a lost respawn
+    // snapshot.
+    uint16_t localSpawnYawQ;
     KillFeedEntry recentKills[KILL_FEED_SIZE];
     // The recipient's own state after serverTick; reconcile against it.
     sim::PlayerSimState local;
     RemotePlayerState remotes[MAX_PLAYERS - 1];
 };
 static_assert(sizeof(Snapshot) == 572, "Snapshot layout is a wire contract");
+static_assert(offsetof(Snapshot, localSpawnYawQ) == 34,
+              "localSpawnYawQ must occupy the old padding bytes");
 static_assert(1u + sizeof(Snapshot) <= 1024u,
               "Snapshot must fit one packet with its type byte");

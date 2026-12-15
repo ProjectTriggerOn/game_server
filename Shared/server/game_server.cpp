@@ -298,6 +298,7 @@ void GameServer::RunTick() {
         if (slot.respawnTicksLeft == 0) {
             const SpawnPoint spawn = GetSpawnPoint(slot.team);
             sim::Respawn(slot.state, spawn.position, spawn.yaw);
+            slot.spawnYaw = spawn.yaw;
             LogLine(LogLevel::INFO, "Player %u respawned", static_cast<unsigned>(id));
         }
     }
@@ -357,6 +358,7 @@ void GameServer::HandleJoin(uint8_t id) {
     fresh.team = AssignTeam();
     const SpawnPoint spawn = GetSpawnPoint(fresh.team);
     fresh.state = sim::SpawnState(spawn.position, spawn.yaw);
+    fresh.spawnYaw = spawn.yaw;
     fresh.joinedTick = tick_;
     // ENDED was rearmed above; step 7 derives the flag for every other phase.
     if (matchState_ == MatchState::COUNTDOWN) {
@@ -561,6 +563,7 @@ void GameServer::ResetMatch() {
         }
         const SpawnPoint spawn = GetSpawnPoint(slot.team);
         slot.state = sim::SpawnState(spawn.position, spawn.yaw);
+        slot.spawnYaw = spawn.yaw;
         slot.kills = 0;
         slot.deaths = 0;
         slot.respawnTicksLeft = 0;
@@ -599,6 +602,7 @@ void GameServer::BroadcastSnapshots() {
         snapshot.hitByPlayerId = me.hitBy;
         snapshot.lastShotResult = me.lastShotResult;
         snapshot.lastShotSeqMod = me.lastShotSeqMod;
+        snapshot.localSpawnYawQ = QuantizeYaw16(me.spawnYaw);
         for (int i = 0; i < KILL_FEED_SIZE; ++i) {
             snapshot.recentKills[i] = recentKills_[i];
         }
