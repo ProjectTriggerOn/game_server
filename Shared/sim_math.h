@@ -14,6 +14,7 @@ inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline float LengthSq(Vec3 v) { return Dot(v, v); }
 
 constexpr float PI = 3.14159265358979323846f;
+constexpr float TWO_PI = 6.28318530717958647692f;
 
 namespace detail {
 
