@@ -1,22 +1,20 @@
-// Server entry point. Loads the map, opens the ENet transport and runs the
-// authoritative game loop.
-
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <thread>
+#include <string>
 
 #include "enet_server_network.h"
+#include "fallback_map.h"
 #include "map_io.h"
 #include "server/game_server.h"
+#include "server_cli.h"
 #include "server_log.h"
-#include "sim_config.h"
+#include "tick_clock.h"
+#include "tick_stats.h"
 
-static volatile bool g_Running = true;
+static volatile std::sig_atomic_t g_Running = 1;
 
-static void SignalHandler(int) { g_Running = false; }
+static void SignalHandler(int) { g_Running = 0; }
 
 static void LogSink(LogLevel level, const char* line) {
     if (level == LogLevel::WARN) {
@@ -26,18 +24,22 @@ static void LogSink(LogLevel level, const char* line) {
     }
 }
 
-int main(int argc, char* argv[]) {
-    std::signal(SIGINT, SignalHandler);
+static void WarnUnknownArgument(const char* arg) {
+    SLOG_WARN("WARN: ignoring unknown argument '%s'", arg);
+}
 
-    uint16_t port = 7777;
-    const char* mapPath = "yard.map";
-    for (int i = 1; i < argc; i++) {
-        if (std::strncmp(argv[i], "--port=", 7) == 0) {
-            port = static_cast<uint16_t>(std::atoi(argv[i] + 7));
-        } else if (std::strncmp(argv[i], "--map=", 6) == 0) {
-            mapPath = argv[i] + 6;
-        }
+int main(int argc, char* argv[]) {
+    ServerCli cli;
+    if (!ParseServerArgs(argc, argv, cli, WarnUnknownArgument)) {
+        PrintServerUsage(argv[0]);
+        return 2;
     }
+
+    std::signal(SIGINT, SignalHandler);
+    std::signal(SIGTERM, SignalHandler);
+
+    const uint16_t port = cli.port;
+    const char* mapPath = cli.mapPath;
 
     std::printf("========================================\n");
     std::printf("  TriggerOn Game Server v2.0.1\n");
@@ -45,14 +47,17 @@ int main(int argc, char* argv[]) {
     std::printf("  Port: %u\n", static_cast<unsigned>(port));
     std::printf("========================================\n");
 
+    SetLogSink(LogSink);
+
     mapio::MapData map;
     if (!mapio::Read(mapPath, map)) {
-        SLOG_WARN("WARNING: --map missing/unreadable ('%s'); running with an "
-                  "empty map",
+        // The compiled map has no spawns, so spawns use the
+        // GameServer strips and a client's map checksum will not match.
+        SLOG_WARN("WARNING: --map missing/unreadable ('%s'); using the compiled "
+                  "MAP_COLLIDERS (a client's map checksum will not match)",
                   mapPath);
+        map = BuildFallbackMap();
     }
-
-    SetLogSink(LogSink);
 
     ENetServerNetwork network;
     if (!network.Initialize(port)) {
@@ -63,44 +68,52 @@ int main(int argc, char* argv[]) {
     }
 
     GameServer server;
-    server.Initialize(&network, map, 1, MatchConfig::MIN_PLAYERS);
+    server.lagCompLog = cli.lagCompLog;
+    server.Initialize(&network, map, 1, cli.minPlayers);
 
     SLOG_INFO("Running. Press Ctrl+C to stop.");
 
-    auto lastTime = std::chrono::steady_clock::now();
-    double accumulator = 0.0;
+    TickClock clock(TickClock::Clock::now());
+    TickStats runStats;
+    TickWindow window;
     uint32_t lastReportedTick = 0;
+
     while (g_Running) {
-        const auto now = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(now - lastTime).count();
-        lastTime = now;
-        // A hitch must not become a burst: cap the pending ticks, as v1 did.
-        const double maxDelta = 4.0 * static_cast<double>(sim::TICK_DT);
-        if (dt > maxDelta) {
-            dt = maxDelta;
-        }
-        accumulator += dt;
-
-        network.PollEvents(0);
-        while (accumulator >= static_cast<double>(sim::TICK_DT)) {
+        // The same call waits for the next deadline and receives packets that
+        // arrive before it.
+        network.PollEvents(clock.MillisUntilNext(TickClock::Clock::now()));
+        const int due = clock.TicksDue(TickClock::Clock::now());
+        for (int i = 0; i < due; ++i) {
             network.RefillRecvBudgets();
+            const auto tickStart = TickClock::Clock::now();
             server.RunTick();
-            accumulator -= static_cast<double>(sim::TICK_DT);
-        }
+            const int64_t elapsed =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    TickClock::Clock::now() - tickStart)
+                    .count();
+            const uint64_t nanos =
+                elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0;
+            runStats.Add(nanos);
+            window.Add(nanos);
 
-        if (server.CurrentTick() - lastReportedTick >= 64) {
-            lastReportedTick = server.CurrentTick();
-            SLOG_INFO("Tick: %u | Clients: %u | Players: %u",
-                      server.CurrentTick(),
-                      static_cast<unsigned>(network.ConnectedCount()),
-                      static_cast<unsigned>(server.PlayerCount()));
-            network.ReportRecvStatsAndReset();
+            if (server.CurrentTick() - lastReportedTick >= 64) {
+                lastReportedTick = server.CurrentTick();
+                const std::string p99 = FormatMs2(window.PercentileMs(99));
+                const std::string max = FormatMs2(window.MaxMs());
+                SLOG_INFO("Tick: %u | Clients: %zu | Players: %zu | "
+                          "TickP99: %sms | TickMax: %sms",
+                          server.CurrentTick(), network.ConnectedCount(),
+                          server.PlayerCount(), p99.c_str(), max.c_str());
+                network.ReportRecvStatsAndReset();
+                window.Reset();
+            }
         }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     SLOG_INFO("Shutting down...");
     network.Finalize();
+    SLOG_INFO("TickStats n=%zu p50=%.3fms p99=%.3fms max=%.3fms",
+              runStats.Count(), runStats.PercentileMs(50),
+              runStats.PercentileMs(99), runStats.MaxMs());
     return 0;
 }

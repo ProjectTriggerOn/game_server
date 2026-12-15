@@ -1,43 +1,25 @@
-//=============================================================================
-// session_test.cpp
-//
-// Headless conformance test for the connect/join split: an ENet peer is a
-// TRANSPORT connection, not a match participant. A client opens its peer at
-// process start and sits on the title screen; the server must not spawn it,
-// must not count it toward MatchConfig::MIN_PLAYERS, and must not broadcast
-// snapshots to it, until it asks to join.
-//
+// Headless conformance test for the server lifecycle: an ENet peer is a
+// TRANSPORT connection, not a match participant, until it sends JOIN_REQUEST.
 // This is a TEST TOOL, not shipped code. Exit code 0 = PASS, 1 = FAIL.
 //
 // Scenarios:
-//   --scenario lurker   One peer connects and never joins. It must receive
-//                       MAP_INFO (so it can verify the map before committing)
-//                       and ZERO snapshots.
-//   --scenario join     One peer connects, holds without joining (zero
-//                       snapshots), then sends JOIN_REQUEST and must start
-//                       receiving snapshots naming it as the local player.
-//   --scenario phantom  Two lurkers plus one joined player. The room holds one
-//                       real player against MIN_PLAYERS=2, so the match must
-//                       stay in WAITING for the whole window: two clients
-//                       parked on the title screen cannot burn a match.
-//   --scenario match    The control for `phantom`, which would also pass if
-//                       joining were broken outright: two peers that DO join
-//                       must carry the room WAITING -> COUNTDOWN -> PLAYING.
+//   --scenario lurker   Connect and never join: MAP_INFO but zero snapshots.
+//   --scenario join     Join later: zero snapshots before, flow after.
+//   --scenario phantom  Two lurkers plus one joined player: the room holds one
+//                       real player against MIN_PLAYERS=2, so WAITING forever.
+//   --scenario match    Two peers that join carry WAITING -> COUNTDOWN ->
+//                       PLAYING (the control for phantom).
 //   --scenario silent   A joined player holds FIRE, then stops sending input
-//                       while its connection stays up (a frozen client, or a
-//                       cable pulled before ENet notices: ENet takes 5-30s to
-//                       declare a peer gone). The server must stop acting on
-//                       the last command it received instead of firing on
-//                       that player's behalf until the timeout.
-//
-// Build (from the game_server directory, same flags as the Makefile):
-//   g++ -std=c++17 -O2 -INetwork -IThirdParty/enet/include tools/session_test.cpp
-//       -o session_test -LThirdParty/enet/lib -lenet -lpthread
-//=============================================================================
+//                       without closing the peer. The server must stop firing
+//                       on the stale command instead of acting for the player
+//                       until ENet's 5-30s timeout.
+//   --scenario version  Connect with a mismatched protocol version: a
+//                       DISCONNECT carrying VERSION_MISMATCH, never MAP_INFO.
 
 #include <enet/enet.h>
-#include "net_common.h"   // Snapshot, MatchState, MAX_PLAYERS (POD)
-#include "net_packet.h"   // PacketType, MapInfo
+#include "lab_port.h"
+#include "protocol.h"
+#include "sim_config.h"
 
 #include <cstdio>
 #include <cstring>
@@ -54,10 +36,10 @@ static const char* StateName(uint8_t s)
 {
     switch (s)
     {
-    case MatchState::WAITING:   return "WAITING";
-    case MatchState::COUNTDOWN: return "COUNTDOWN";
     case MatchState::PLAYING:   return "PLAYING";
     case MatchState::ENDED:     return "ENDED";
+    case MatchState::WAITING:   return "WAITING";
+    case MatchState::COUNTDOWN: return "COUNTDOWN";
     default:                    return "UNKNOWN";
     }
 }
@@ -74,8 +56,11 @@ struct TestPeer
     bool     connected      = false;
     bool     gotMapInfo     = false;
     bool     joinSent       = false;
+    bool     disconnected   = false;
+    uint32_t disconnectData = 0;
     uint32_t snapsBeforeJoin = 0;
     uint32_t snapsAfterJoin  = 0;
+    uint32_t lastSnapshotTick = 0;
     uint8_t  localPlayerId  = 0xFF;
     // From the most recent snapshot: this peer's own authoritative state.
     uint16_t fireCounter    = 0;
@@ -83,15 +68,16 @@ struct TestPeer
     // Every distinct matchState this peer was told about, in order seen.
     std::vector<uint8_t> statesSeen;
 
-    bool Open(const std::string& label, const char* host_, uint16_t port)
+    bool Open(const std::string& label, const char* hostName, uint16_t port,
+              uint32_t version)
     {
         name = label;
         host = enet_host_create(nullptr, 1, 2, 0, 0);
         if (!host) return false;
         ENetAddress addr;
-        enet_address_set_host(&addr, host_);
+        enet_address_set_host(&addr, hostName);
         addr.port = port;
-        peer = enet_host_connect(host, &addr, 2, 0);
+        peer = enet_host_connect(host, &addr, 2, version);
         return peer != nullptr;
     }
 
@@ -103,8 +89,8 @@ struct TestPeer
         host = nullptr;
     }
 
-    // Ask to join the match room. This is what the real client sends when the
-    // player leaves the title screen, not when the process starts.
+    // Ask to join the match room, as the real client does when the player
+    // leaves the title screen.
     void SendJoin()
     {
         if (!peer || joinSent) return;
@@ -115,14 +101,21 @@ struct TestPeer
         joinSent = true;
     }
 
-    // One INPUT_CMD, framed exactly as the real client frames it.
-    void SendInput(const InputCmd& cmd)
+    // One command for the tick after the newest snapshot. Before the first
+    // snapshot tick 0 is sent, which the server drops as LATE.
+    void SendInput(uint16_t held, uint16_t pressed)
     {
         if (!peer) return;
-        uint8_t buf[1 + sizeof(InputCmd)];
-        buf[0] = static_cast<uint8_t>(PacketType::INPUT_CMD);
-        std::memcpy(buf + 1, &cmd, sizeof(InputCmd));
-        ENetPacket* pkt = enet_packet_create(buf, sizeof(buf), ENET_PACKET_FLAG_UNSEQUENCED);
+        InputPacket packet{};
+        packet.count = 1;
+        packet.cmds[0].tick = lastSnapshotTick == 0 ? 0 : lastSnapshotTick + 2;
+        packet.cmds[0].held = held;
+        packet.cmds[0].pressed = pressed;
+        uint8_t buffer[1 + sizeof(InputPacket)];
+        buffer[0] = static_cast<uint8_t>(PacketType::INPUT);
+        std::memcpy(buffer + 1, &packet, sizeof(packet));
+        ENetPacket* pkt = enet_packet_create(buffer, sizeof(buffer),
+                                             ENET_PACKET_FLAG_UNSEQUENCED);
         if (!pkt) return;
         enet_peer_send(peer, 0, pkt);
     }
@@ -141,6 +134,8 @@ struct TestPeer
 
             case ENET_EVENT_TYPE_DISCONNECT:
                 connected = false;
+                disconnected = true;
+                disconnectData = ev.data;
                 peer = nullptr;
                 break;
 
@@ -154,9 +149,10 @@ struct TestPeer
                         Snapshot s;
                         std::memcpy(&s, ev.packet->data + 1, sizeof(Snapshot));
                         if (joinSent) snapsAfterJoin++; else snapsBeforeJoin++;
+                        lastSnapshotTick = s.serverTick;
                         localPlayerId = s.localPlayerId;
-                        fireCounter = s.localPlayer.fireCounter;
-                        stateFlags = s.localPlayer.stateFlags;
+                        fireCounter = s.local.fireCounter;
+                        stateFlags = s.local.flags;
                         if (statesSeen.empty() || statesSeen.back() != s.matchState)
                             statesSeen.push_back(s.matchState);
                     }
@@ -207,20 +203,45 @@ static bool Check(const char* what, bool ok)
     return ok;
 }
 
+static int Usage(const char* program)
+{
+    std::printf("usage: %s --port P [--host H] [--scenario S] [--secs N] [--version N]\n"
+                "  --port is required; the test lab only allows 7900-7999.\n",
+                program);
+    return 2;
+}
+
 //=============================================================================
 int main(int argc, char** argv)
 {
     std::string scenario = "lurker";
     std::string host = "127.0.0.1";
-    uint16_t port = 7777;
+    uint16_t port = 0;
+    bool portSet = false;
+    uint32_t version = PROTOCOL_VERSION;
+    bool versionSet = false;
     double secs = 0.0;   // 0 = per-scenario default
 
     for (int i = 1; i < argc; i++)
     {
         if (!std::strcmp(argv[i], "--scenario") && i + 1 < argc) scenario = argv[++i];
         else if (!std::strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
-        else if (!std::strcmp(argv[i], "--port") && i + 1 < argc) port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--port"))
+        {
+            if (i + 1 >= argc || !ParseLabPort(argv[i + 1], port)) return Usage(argv[0]);
+            ++i;
+            portSet = true;
+        }
         else if (!std::strcmp(argv[i], "--secs") && i + 1 < argc) secs = std::atof(argv[++i]);
+        else if (!std::strcmp(argv[i], "--version") && i + 1 < argc) {
+            version = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            versionSet = true;
+        }
+    }
+
+    if (!portSet)
+    {
+        return Usage(argv[0]);
     }
 
     if (enet_initialize() != 0)
@@ -239,7 +260,7 @@ int main(int argc, char** argv)
         if (secs <= 0.0) secs = 10.0;
 
         TestPeer a;
-        if (!a.Open("lurker", host.c_str(), port)) { std::printf("FAIL: connect\n"); return 1; }
+        if (!a.Open("lurker", host.c_str(), port, version)) { std::printf("FAIL: connect\n"); return 1; }
         std::vector<TestPeer*> peers{ &a };
         Run(peers, secs, [](double) {});
 
@@ -252,12 +273,12 @@ int main(int argc, char** argv)
     //-------------------------------------------------------------------------
     else if (scenario == "join")
     {
-        // Connect at process start, join later — the real client's lifecycle.
+        // Connect at process start, join later - the real client's lifecycle.
         if (secs <= 0.0) secs = 10.0;
         const double joinAt = secs * 0.4;
 
         TestPeer a;
-        if (!a.Open("joiner", host.c_str(), port)) { std::printf("FAIL: connect\n"); return 1; }
+        if (!a.Open("joiner", host.c_str(), port, version)) { std::printf("FAIL: connect\n"); return 1; }
         std::vector<TestPeer*> peers{ &a };
 
         uint32_t snapsAtJoin = 0;
@@ -284,9 +305,9 @@ int main(int argc, char** argv)
         if (secs <= 0.0) secs = 20.0;
 
         TestPeer t1, t2, j;
-        if (!t1.Open("title-1", host.c_str(), port) ||
-            !t2.Open("title-2", host.c_str(), port) ||
-            !j.Open("player",  host.c_str(), port))
+        if (!t1.Open("title-1", host.c_str(), port, version) ||
+            !t2.Open("title-2", host.c_str(), port, version) ||
+            !j.Open("player",  host.c_str(), port, version))
         {
             std::printf("FAIL: connect\n");
             return 1;
@@ -318,8 +339,8 @@ int main(int argc, char** argv)
         if (secs <= 0.0) secs = MatchConfig::COUNTDOWN_DURATION + 8.0;
 
         TestPeer p1, p2;
-        if (!p1.Open("player-1", host.c_str(), port) ||
-            !p2.Open("player-2", host.c_str(), port))
+        if (!p1.Open("player-1", host.c_str(), port, version) ||
+            !p2.Open("player-2", host.c_str(), port, version))
         {
             std::printf("FAIL: connect\n");
             return 1;
@@ -351,11 +372,9 @@ int main(int argc, char** argv)
     {
         // Alone in the room, so the match stays in WAITING, which is a warm-up
         // you can shoot in. Hold FIRE briefly, then go quiet without closing
-        // the peer. Samples are taken well after any reasonable staleness
-        // window, and the gap between them is long enough for several shots at
-        // either team's rate of fire (600 / 800 RPM) while staying inside one
-        // 30-round magazine, so a server still firing on the stale command
-        // cannot hide behind an empty magazine.
+        // the peer. Samples are taken well after the 16-tick staleness window,
+        // and the gap is long enough for several shots at either team's rate
+        // while staying inside one 30-round magazine.
         constexpr double JOIN_AT      = 1.0;
         constexpr double FIRE_FOR     = 0.3;
         constexpr double SAMPLE_A     = 0.75;  // after going quiet
@@ -363,13 +382,14 @@ int main(int argc, char** argv)
         if (secs <= 0.0) secs = JOIN_AT + 1.0 + FIRE_FOR + SAMPLE_B + 0.25;
 
         TestPeer a;
-        if (!a.Open("player", host.c_str(), port)) { std::printf("FAIL: connect\n"); return 1; }
+        if (!a.Open("player", host.c_str(), port, version)) { std::printf("FAIL: connect\n"); return 1; }
         std::vector<TestPeer*> peers{ &a };
 
         double fireStart = -1.0, quietAt = -1.0, lastSend = -1.0;
-        uint32_t seq = 0;
         uint16_t firedWhileHeld = 0, fcA = 0, fcB = 0;
+        uint32_t quietTick = 0, tickA = 0, tickB = 0;
         bool sampledA = false, sampledB = false, firingFlagAtB = true;
+        bool connectedAtA = false, connectedAtB = false;
 
         Run(peers, secs, [&](double el) {
             if (el >= JOIN_AT && a.gotMapInfo) a.SendJoin();
@@ -380,22 +400,32 @@ int main(int argc, char** argv)
 
             if (el < fireStart + FIRE_FOR)
             {
-                if (el - lastSend >= 1.0 / 60.0)   // the real client's send rate
+                if (el - lastSend >= 1.0 / sim::TICK_RATE)
                 {
-                    InputCmd cmd{};
-                    cmd.tickId = ++seq;
-                    cmd.buttons = InputButtons::FIRE;
-                    a.SendInput(cmd);
+                    a.SendInput(InputButtons::FIRE, 0);
                     lastSend = el;
                 }
                 return;
             }
-            if (quietAt < 0.0) { quietAt = el; firedWhileHeld = a.fireCounter; }
+            if (quietAt < 0.0)
+            {
+                quietAt = el;
+                quietTick = a.lastSnapshotTick;
+                firedWhileHeld = a.fireCounter;
+            }
 
-            if (!sampledA && el >= quietAt + SAMPLE_A) { fcA = a.fireCounter; sampledA = true; }
+            if (!sampledA && el >= quietAt + SAMPLE_A)
+            {
+                fcA = a.fireCounter;
+                tickA = a.lastSnapshotTick;
+                connectedAtA = a.connected;
+                sampledA = true;
+            }
             if (!sampledB && el >= quietAt + SAMPLE_B)
             {
                 fcB = a.fireCounter;
+                tickB = a.lastSnapshotTick;
+                connectedAtB = a.connected;
                 firingFlagAtB = (a.stateFlags & NetStateFlags::IS_FIRING) != 0;
                 sampledB = true;
             }
@@ -404,12 +434,42 @@ int main(int argc, char** argv)
         ok &= Check("the player joined and fired while FIRE was being sent",
                     a.snapsAfterJoin > 0 && firedWhileHeld > 0);
         ok &= Check("both samples were taken after going quiet", sampledA && sampledB);
+        ok &= Check("the peer stayed connected through both samples",
+                    connectedAtA && connectedAtB);
+        ok &= Check("snapshots advanced from quiet to sample A", tickA > quietTick);
+        ok &= Check("snapshots advanced from sample A to sample B", tickB > tickA);
         ok &= Check("no shots after input stopped (server dropped the stale command)",
                     sampledA && sampledB && fcB == fcA);
         ok &= Check("IS_FIRING is no longer broadcast for the silent player",
                     sampledB && !firingFlagAtB);
+        std::printf("      ticks: quiet %u   A %u   B %u\n", quietTick, tickA, tickB);
         std::printf("      fireCounter: while held %u   quiet+%.2fs %u   quiet+%.2fs %u\n",
                     firedWhileHeld, SAMPLE_A, fcA, SAMPLE_B, fcB);
+        a.Close();
+    }
+    //-------------------------------------------------------------------------
+    else if (scenario == "version")
+    {
+        // A peer speaking another protocol version must be dropped with the
+        // reason in the disconnect data, before it can see the map.
+        if (secs <= 0.0) secs = 2.0;
+        const uint32_t connectVersion = versionSet ? version : 1;
+
+        TestPeer a;
+        if (!a.Open("mismatch", host.c_str(), port, connectVersion))
+        {
+            std::printf("FAIL: connect\n");
+            return 1;
+        }
+        std::vector<TestPeer*> peers{ &a };
+        Run(peers, secs, [](double) {});
+
+        ok &= Check("the server answered with a DISCONNECT event", a.disconnected);
+        ok &= Check("the disconnect data is VERSION_MISMATCH",
+                    a.disconnected && a.disconnectData == DisconnectReason::VERSION_MISMATCH);
+        ok &= Check("a rejected peer received no MAP_INFO", !a.gotMapInfo);
+        std::printf("      connect version: %u   disconnect data: %u\n",
+                    connectVersion, a.disconnectData);
         a.Close();
     }
     //-------------------------------------------------------------------------

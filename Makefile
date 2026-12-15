@@ -44,7 +44,7 @@ build/obj/tests/server/%.o: tests/server/%.cpp
 	$(CXX) $(SERVER_TEST_FLAGS) -c $< -o $@
 
 # The tests exercise the v2 GameServer, so they link the server objects (all
-# but main.o). The v1 tool sources are not built.
+# but main.o). The headless tools are opt-in via `make tools`.
 $(TEST_BIN): $(TEST_OBJS) $(SERVER_OBJS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(TEST_OBJS) $(SERVER_OBJS) -o $@ -LThirdParty/enet/lib -lenet -lpthread

@@ -14,11 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY . .
 
-# Server (uses the project Makefile) + the test client (same flags as the Makefile).
 RUN make -j"$(nproc)" && \
-    g++ -std=c++17 -O2 -INetwork -IThirdParty/enet/include \
-        tools/flood_client.cpp -o floodtest \
-        -LThirdParty/enet/lib -lenet -lpthread && \
+    make -j"$(nproc)" tools && \
     chmod +x tools/run_floodtest.sh
 
 ENTRYPOINT ["tools/run_floodtest.sh"]

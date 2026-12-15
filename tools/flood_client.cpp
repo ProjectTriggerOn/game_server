@@ -1,29 +1,22 @@
-//=============================================================================
-// flood_client.cpp
-//
-// Headless ENet load/flood test client for the TriggerOn game server.
-// Used to capture before/after data for the single-client-flood mitigation.
-// This is a TEST TOOL, not shipped code.
+// Headless ENet load/flood test client for the v2 server. This is a TEST TOOL,
+// not shipped code.
 //
 // Modes:
-//   --rate N   Send N InputCmd/sec (a simulated normal player) AND measure the
-//              interval between received Snapshots — the victim's view of server
-//              health. A healthy server broadcasts every tick (~32/s => ~31ms).
-//   --flood    Send InputCmd as fast as possible (the attacker).
-//   --junk     Send wrong-length packets as fast as possible (malformed flood,
-//              exercises the receive loop without producing valid input).
+//   --rate N   Send N InputPackets/s (a simulated normal player), join the
+//              match and measure the interval between received snapshots - the
+//              victim's view of server health. A healthy 64 Hz server
+//              broadcasts every tick (~15.6ms).
+//   --flood    Send InputPackets as fast as possible (the attacker).
+//   --junk     Send wrong-length packets as fast as possible (malformed flood).
 //
-// Options: --host H (default 127.0.0.1)  --port P (7777)
+// Options: --host H (default 127.0.0.1)  --port P (required)
 //          --secs S (30)  --label L (tag for log lines)
 //
-// Build (from the game_server directory, same flags as the server Makefile):
-//   g++ -std=c++17 -O2 -INetwork -IThirdParty/enet/include tools/flood_client.cpp
-//       -o floodtest -LThirdParty/enet/lib -lenet -lpthread   (link: -Lenet lib)
-//=============================================================================
+// Build (from the game_server directory): make tools
 
 #include <enet/enet.h>
-#include "net_common.h"   // InputCmd, Snapshot layout (POD)
-#include "net_packet.h"   // PacketType
+#include "lab_port.h"
+#include "protocol.h"
 
 #include <cstdio>
 #include <cstring>
@@ -35,22 +28,25 @@
 
 using Clock = std::chrono::steady_clock;
 
-// Build a valid 33-byte INPUT_CMD payload. All float fields are finite so the
-// packet passes the server's NaN/Inf gate and reaches the tagged-input queue —
-// i.e. this exercises the full (worst-case) receive path, not an early reject.
-static void BuildInputPacket(uint8_t* buf, uint32_t tickId)
+// A valid one-command packet: every float is finite so it passes the decoder.
+static void SendInputPacket(ENetPeer* peer, uint32_t tick)
 {
-    buf[0] = static_cast<uint8_t>(PacketType::INPUT_CMD);
-    InputCmd cmd{};
-    cmd.tickId       = tickId;
-    cmd.moveAxisX    = 0.0f;
-    cmd.moveAxisY    = 0.0f;
-    cmd.yaw          = 0.0f;
-    cmd.pitch        = 0.0f;
-    cmd.buttons      = 0;
-    cmd.viewTick     = 0;
-    cmd.viewTickFrac = 0.0f;
-    std::memcpy(buf + 1, &cmd, sizeof(InputCmd));
+    InputPacket packet{};
+    packet.count = 1;
+    packet.cmds[0].tick = tick;
+    uint8_t buffer[1 + sizeof(InputPacket)];
+    buffer[0] = static_cast<uint8_t>(PacketType::INPUT);
+    std::memcpy(buffer + 1, &packet, sizeof(packet));
+    ENetPacket* pkt = enet_packet_create(buffer, sizeof(buffer),
+                                        ENET_PACKET_FLAG_UNSEQUENCED);
+    if (pkt) enet_peer_send(peer, 0, pkt);
+}
+
+static void SendJoin(ENetPeer* peer)
+{
+    uint8_t type = static_cast<uint8_t>(PacketType::JOIN_REQUEST);
+    ENetPacket* pkt = enet_packet_create(&type, 1, ENET_PACKET_FLAG_RELIABLE);
+    if (pkt) enet_peer_send(peer, 0, pkt);
 }
 
 int main(int argc, char** argv)
@@ -58,8 +54,9 @@ int main(int argc, char** argv)
     std::string mode = "rate";
     std::string host = "127.0.0.1";
     std::string label = "client";
-    int port = 7777;
-    int rate = 60;
+    uint16_t port = 0;
+    bool portSet = false;
+    int rate = 64;
     int secs = 30;
 
     for (int i = 1; i < argc; ++i)
@@ -67,11 +64,32 @@ int main(int argc, char** argv)
         std::string a = argv[i];
         if      (a == "--flood") mode = "flood";
         else if (a == "--junk")  mode = "junk";
-        else if (a == "--rate" && i + 1 < argc) { mode = "rate"; rate = atoi(argv[++i]); }
+        else if (a == "--rate" && i + 1 < argc) { mode = "rate"; rate = std::atoi(argv[++i]); }
         else if (a == "--host" && i + 1 < argc) host  = argv[++i];
-        else if (a == "--port" && i + 1 < argc) port  = atoi(argv[++i]);
-        else if (a == "--secs" && i + 1 < argc) secs  = atoi(argv[++i]);
+        else if (a == "--port")
+        {
+            if (i + 1 >= argc || !ParseLabPort(argv[i + 1], port))
+            {
+                std::printf("usage: %s --port P [--host H] [--rate N | --flood | --junk]\n"
+                            "                [--secs S] [--label L]\n"
+                            "  --port is required; the test lab only allows 7900-7999.\n",
+                            argv[0]);
+                return 2;
+            }
+            ++i;
+            portSet = true;
+        }
+        else if (a == "--secs" && i + 1 < argc) secs  = std::atoi(argv[++i]);
         else if (a == "--label"&& i + 1 < argc) label = argv[++i];
+    }
+
+    if (!portSet)
+    {
+        std::printf("usage: %s --port P [--host H] [--rate N | --flood | --junk]\n"
+                    "                [--secs S] [--label L]\n"
+                    "  --port is required; the test lab only allows 7900-7999.\n",
+                    argv[0]);
+        return 2;
     }
 
     if (enet_initialize() != 0)
@@ -88,10 +106,11 @@ int main(int argc, char** argv)
     enet_address_set_host(&addr, host.c_str());
     addr.port = static_cast<uint16_t>(port);
 
-    ENetPeer* peer = enet_host_connect(client, &addr, 2, 0);
+    ENetPeer* peer = enet_host_connect(client, &addr, 2, PROTOCOL_VERSION);
     if (!peer) { fprintf(stderr, "[%s] connect failed\n", label.c_str()); return 1; }
 
-    // Wait up to 5s for the connection handshake.
+    // Wait up to 5s for the protocol handshake; a version mismatch shows up as
+    // a disconnect here, not as a connect.
     ENetEvent ev;
     bool connected = false;
     for (int waited = 0; waited < 5000 && !connected; waited += 100)
@@ -99,6 +118,13 @@ int main(int argc, char** argv)
         while (enet_host_service(client, &ev, 100) > 0)
         {
             if (ev.type == ENET_EVENT_TYPE_CONNECT) { connected = true; break; }
+            if (ev.type == ENET_EVENT_TYPE_DISCONNECT)
+            {
+                fprintf(stderr, "[%s] server refused the connection (data=%u)\n",
+                        label.c_str(), static_cast<unsigned>(ev.data));
+                enet_host_destroy(client);
+                return 1;
+            }
             if (ev.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(ev.packet);
         }
     }
@@ -112,13 +138,18 @@ int main(int argc, char** argv)
            label.c_str(), host.c_str(), port, mode.c_str(), rate, secs);
     fflush(stdout);
 
+    const bool victim = (mode == "rate");
     const auto start = Clock::now();
     const auto deadline = start + std::chrono::seconds(secs);
 
     uint64_t sent = 0, snaps = 0;
-    uint32_t tickId = 1;
+    uint32_t floodTick = 1;
+    bool gotMapInfo = false, joinSent = false;
+    bool haveSnapshot = false;
+    uint32_t lastSnapshotTick = 0;
 
-    // Victim metric: interval between consecutive received snapshots (per-second window).
+    // Victim metric: interval between consecutive received snapshots. The gap
+    // before the first snapshot is join latency, not server health.
     auto lastSnap = Clock::now();
     double sumIntervalMs = 0.0, maxIntervalMs = 0.0;
     uint64_t intervalCount = 0;
@@ -131,8 +162,7 @@ int main(int argc, char** argv)
     auto lastReport = Clock::now();
     uint64_t sentAtReport = 0, snapAtReport = 0;
 
-    uint8_t inbuf[1 + sizeof(InputCmd)];
-    const uint8_t junkbuf[5] = { 0xEE, 1, 2, 3, 4 };  // wrong length + unknown type
+    const uint8_t junkbuf[5] = { 0xEE, 1, 2, 3, 4 };  // unknown type, bad length
 
     bool running = true;
     while (running && Clock::now() < deadline)
@@ -143,24 +173,56 @@ int main(int argc, char** argv)
             if (ev.type == ENET_EVENT_TYPE_RECEIVE)
             {
                 if (ev.packet->dataLength >= 1 &&
-                    ev.packet->data[0] == static_cast<uint8_t>(PacketType::SNAPSHOT))
+                    ev.packet->data[0] == static_cast<uint8_t>(PacketType::SNAPSHOT) &&
+                    ev.packet->dataLength == 1 + sizeof(Snapshot))
                 {
-                    auto now = Clock::now();
-                    double ms = std::chrono::duration<double, std::milli>(now - lastSnap).count();
+                    Snapshot snapshot;
+                    std::memcpy(&snapshot, ev.packet->data + 1, sizeof(Snapshot));
+                    lastSnapshotTick = snapshot.serverTick;
+                    const auto now = Clock::now();
+                    if (haveSnapshot)
+                    {
+                        double ms = std::chrono::duration<double, std::milli>(
+                                        now - lastSnap).count();
+                        sumIntervalMs += ms;
+                        if (ms > maxIntervalMs) maxIntervalMs = ms;
+                        intervalCount++;
+                    }
+                    haveSnapshot = true;
                     lastSnap = now;
-                    sumIntervalMs += ms;
-                    if (ms > maxIntervalMs) maxIntervalMs = ms;
-                    intervalCount++;
                     snaps++;
+                }
+                else if (ev.packet->dataLength == 1 + sizeof(MapInfo) &&
+                         ev.packet->data[0] == static_cast<uint8_t>(PacketType::MAP_INFO))
+                {
+                    gotMapInfo = true;
                 }
                 enet_packet_destroy(ev.packet);
             }
             else if (ev.type == ENET_EVENT_TYPE_DISCONNECT)
             {
-                fprintf(stderr, "[%s] disconnected by server\n", label.c_str());
+                const double elapsed =
+                    std::chrono::duration<double>(Clock::now() - start).count();
+                printf("[%s] DISCONNECTED at t=%.1fs\n", label.c_str(), elapsed);
+                fflush(stdout);
                 running = false;
                 break;
             }
+        }
+
+        // A peer that drops (or times out) before --secs is up is a failure;
+        // the runner must not treat a short run as healthy.
+        if (!running)
+        {
+            enet_host_destroy(client);
+            return 1;
+        }
+
+        // The victim joins as soon as the map arrives; the attacker never does.
+        if (victim && !joinSent && gotMapInfo)
+        {
+            SendJoin(peer);
+            joinSent = true;
         }
 
         // 2. Send according to mode.
@@ -168,9 +230,8 @@ int main(int argc, char** argv)
         {
             for (int b = 0; b < 512; ++b)
             {
-                BuildInputPacket(inbuf, tickId++);
-                ENetPacket* p = enet_packet_create(inbuf, sizeof(inbuf), ENET_PACKET_FLAG_UNSEQUENCED);
-                if (p) { enet_peer_send(peer, 0, p); sent++; }
+                SendInputPacket(peer, floodTick++);
+                sent++;
             }
             enet_host_flush(client);
         }
@@ -178,35 +239,41 @@ int main(int argc, char** argv)
         {
             for (int b = 0; b < 512; ++b)
             {
-                ENetPacket* p = enet_packet_create(junkbuf, sizeof(junkbuf), ENET_PACKET_FLAG_UNSEQUENCED);
-                if (p) { enet_peer_send(peer, 0, p); sent++; }
+                ENetPacket* pkt = enet_packet_create(junkbuf, sizeof(junkbuf),
+                                                     ENET_PACKET_FLAG_UNSEQUENCED);
+                if (pkt) { enet_peer_send(peer, 0, pkt); sent++; }
             }
             enet_host_flush(client);
         }
-        else // rate
+        else
         {
-            auto now = Clock::now();
+            const auto now = Clock::now();
             while (now >= nextSend)
             {
-                BuildInputPacket(inbuf, tickId++);
-                ENetPacket* p = enet_packet_create(inbuf, sizeof(inbuf), ENET_PACKET_FLAG_UNSEQUENCED);
-                if (p) { enet_peer_send(peer, 0, p); sent++; }
+                // One command for the tick after the newest snapshot; before
+                // the first snapshot tick 0 is dropped as LATE.
+                SendInputPacket(peer, haveSnapshot ? lastSnapshotTick + 2 : 0);
+                sent++;
                 nextSend += sendPeriod;
             }
             enet_host_flush(client);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        // 3. Per-second progress line.
-        auto now = Clock::now();
+        // 3. Per-second progress line, including the elapsed second so the
+        // runner can select the flood window.
+        const auto now = Clock::now();
         if (now - lastReport >= std::chrono::seconds(1))
         {
             double dt = std::chrono::duration<double>(now - lastReport).count();
             double sps = (sent - sentAtReport) / dt;
             double rps = (snaps - snapAtReport) / dt;
+            double elapsed = std::chrono::duration<double>(now - start).count();
             double avgInt = intervalCount ? (sumIntervalMs / intervalCount) : 0.0;
-            printf("[%s] send=%.0f/s snapRecv=%.0f/s snapInterval(avg/max)=%.1f/%.1fms\n",
-                   label.c_str(), sps, rps, avgInt, maxIntervalMs);
+            printf("[%s] t=%.0fs send=%.0f/s snapRecv=%.0f/s "
+                   "snapInterval(avg/max)=%.6f/%.6fms samples=%llu\n",
+                   label.c_str(), elapsed, sps, rps, avgInt, maxIntervalMs,
+                   (unsigned long long)intervalCount);
             fflush(stdout);
             lastReport = now;
             sentAtReport = sent;
