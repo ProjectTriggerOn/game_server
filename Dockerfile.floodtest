@@ -15,7 +15,7 @@ WORKDIR /app
 COPY . .
 
 RUN make -j"$(nproc)" && \
-    make -j"$(nproc)" tools && \
+    make -j"$(nproc)" floodtest && \
     chmod +x tools/run_floodtest.sh
 
 ENTRYPOINT ["tools/run_floodtest.sh"]

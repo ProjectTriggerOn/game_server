@@ -3,3 +3,6 @@
 game_server
 build/
 bot_client
+session_test
+floodtest
+*.d
