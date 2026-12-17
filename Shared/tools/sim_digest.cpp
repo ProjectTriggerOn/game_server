@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #include "../map_io.h"
@@ -299,6 +302,19 @@ int main(int argc, char** argv) {
   const float spawn_yaw = red_spawn->yaw;
   sim::PlayerSimState state = sim::SpawnState(spawn_position, spawn_yaw);
   const std::vector<sim::Collider> world = sim::CollidersFromMap(map);
+
+  // A fresh checkout has no build/ yet, and --out usually points inside it.
+  const std::filesystem::path out_dir = std::filesystem::path(out_path).parent_path();
+  if (!out_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+      const std::string dir = out_dir.string();
+      std::fprintf(stderr, "sim_digest: cannot create '%s': %s\n", dir.c_str(),
+                   ec.message().c_str());
+      return 1;
+    }
+  }
 
   FILE* out = mapio::OpenFile(out_path, "wb");
   if (out == nullptr) {
